@@ -1,0 +1,22 @@
+# Dependencies
+node_modules/
+
+# Build output
+**/dist/
+**/coverage/
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
+npm-debug.log*
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Local IDE runtime state
+.sii/
