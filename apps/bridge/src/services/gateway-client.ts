@@ -1,0 +1,610 @@
+﻿
+import { randomUUID } from "node:crypto";
+import WebSocket from "ws";
+
+import {
+    GatewayToBridgeSchema,
+    BridgeToGatewaySchema
+} from "@hkc/streamconnect-shared";
+
+import type {
+    ConvertedEventSubChat
+} from "../twitch/chat-message-converter.js";
+
+const GATEWAY_URL =
+    process.env.BRIDGE_GATEWAY_URL ??
+    "ws://127.0.0.1:3002";
+
+const secret = process.env.BRIDGE_GATEWAY_SECRET;
+
+if (
+    !secret ||
+    Buffer.byteLength(secret, "utf8") < 32
+) {
+    throw new Error(
+        "BRIDGE_GATEWAY_SECRET must contain at least 32 UTF-8 bytes."
+    );
+}
+
+const CONNECT_TIMEOUT_MS = 5000;
+const RECONNECT_BASE_MS = 250;
+const RECONNECT_MAX_MS = 10000;
+const CLOSE_TIMEOUT_MS = 2000;
+const DELIVERY_TIMEOUT_MS = 60000;
+const MAX_PENDING_MESSAGES = 500;
+
+function handshakeTimeoutMs(): number {
+    const fallback = 5000;
+
+    if (
+        process.env.NODE_ENV !== "test" ||
+        process.env.BRIDGE_TEST_HANDSHAKE_TIMEOUT_MS === undefined
+    ) {
+        return fallback;
+    }
+
+    const value = Number(
+        process.env.BRIDGE_TEST_HANDSHAKE_TIMEOUT_MS
+    );
+
+    if (
+        !Number.isInteger(value) ||
+        value < 100 ||
+        value > 30000
+    ) {
+        throw new Error(
+            "Invalid BRIDGE_TEST_HANDSHAKE_TIMEOUT_MS."
+        );
+    }
+
+    return value;
+}
+
+const HANDSHAKE_TIMEOUT_MS =
+    handshakeTimeoutMs();
+
+interface PendingDelivery {
+    messageId: string;
+    eventSubMessageId: string;
+    serialized: string;
+    resolve(): void;
+    reject(error: Error): void;
+    timeout: ReturnType<typeof setTimeout>;
+    sentOn: WebSocket | null;
+}
+
+let socket: WebSocket | null = null;
+let ready = false;
+let stopping = false;
+let reconnectAttempt = 0;
+
+let reconnectTimer:
+    ReturnType<typeof setTimeout> | null = null;
+
+let handshakeTimer:
+    ReturnType<typeof setTimeout> | null = null;
+
+let shutdownPromise: Promise<void> | null = null;
+
+const pending =
+    new Map<string, PendingDelivery>();
+
+function clearReconnectTimer(): void {
+    if (reconnectTimer !== null) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+    }
+}
+
+function clearHandshakeTimer(): void {
+    if (handshakeTimer !== null) {
+        clearTimeout(handshakeTimer);
+        handshakeTimer = null;
+    }
+}
+
+function reconnectDelay(attempt: number): number {
+    return Math.min(
+        RECONNECT_MAX_MS,
+        RECONNECT_BASE_MS *
+        2 ** Math.min(attempt - 1, 6)
+    );
+}
+
+function finishDelivery(
+    delivery: PendingDelivery,
+    error?: Error
+): void {
+    if (!pending.delete(delivery.messageId)) {
+        return;
+    }
+
+    clearTimeout(delivery.timeout);
+
+    if (error) {
+        delivery.reject(error);
+    } else {
+        delivery.resolve();
+    }
+}
+
+function flushPending(): void {
+    const ws = socket;
+
+    if (
+        stopping ||
+        !ready ||
+        !ws ||
+        ws.readyState !== WebSocket.OPEN
+    ) {
+        return;
+    }
+
+    for (const delivery of pending.values()) {
+        if (delivery.sentOn === ws) {
+            continue;
+        }
+
+        delivery.sentOn = ws;
+
+        ws.send(
+            delivery.serialized,
+            error => {
+                if (!error) {
+                    return;
+                }
+
+                if (delivery.sentOn === ws) {
+                    delivery.sentOn = null;
+                }
+
+                console.error(
+                    "[Bridge] Gateway send failed:",
+                    error.message
+                );
+
+                if (
+                    socket === ws &&
+                    !stopping
+                ) {
+                    ws.terminate();
+                }
+            }
+        );
+    }
+}
+
+function scheduleReconnect(): void {
+    if (
+        stopping ||
+        reconnectTimer !== null
+    ) {
+        return;
+    }
+
+    reconnectAttempt++;
+
+    const delay = reconnectDelay(
+        reconnectAttempt
+    );
+
+    console.log(
+        `[Bridge] Gateway reconnect in ${delay} ms (attempt ${reconnectAttempt}).`
+    );
+
+    reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+
+        if (!stopping) {
+            connect();
+        }
+    }, delay);
+}
+
+function rejectConnection(
+    ws: WebSocket,
+    code: number,
+    reason: string
+): void {
+    if (ws.readyState === WebSocket.OPEN) {
+        ws.close(code, reason);
+    } else if (
+        ws.readyState === WebSocket.CONNECTING
+    ) {
+        ws.terminate();
+    }
+}
+
+function connect(): void {
+    if (stopping) {
+        return;
+    }
+
+    if (
+        socket !== null &&
+        socket.readyState !== WebSocket.CLOSED
+    ) {
+        return;
+    }
+
+    ready = false;
+
+    let ws: WebSocket;
+
+    try {
+        ws = new WebSocket(
+            GATEWAY_URL,
+            {
+                headers: {
+                    Authorization: `Bearer ${secret}`
+                },
+                handshakeTimeout:
+                    CONNECT_TIMEOUT_MS,
+                perMessageDeflate: false
+            }
+        );
+    } catch (error) {
+        console.error(
+            "[Bridge] Gateway connection creation failed:",
+            error instanceof Error
+                ? error.message
+                : "Unknown error"
+        );
+
+        scheduleReconnect();
+        return;
+    }
+
+    socket = ws;
+
+    ws.on("open", () => {
+        if (stopping || socket !== ws) {
+            rejectConnection(
+                ws,
+                1000,
+                "Bridge shutdown"
+            );
+            return;
+        }
+
+        console.log(
+            "[Bridge] Connected to Gateway."
+        );
+
+        handshakeTimer = setTimeout(() => {
+            if (
+                stopping ||
+                socket !== ws ||
+                ready
+            ) {
+                return;
+            }
+
+            console.warn(
+                "[Bridge] Gateway handshake timeout."
+            );
+
+            ws.terminate();
+        }, HANDSHAKE_TIMEOUT_MS);
+
+        ws.send(JSON.stringify({
+            protocolVersion: 1,
+            messageId: randomUUID(),
+            type: "bridge.hello",
+            sentAt: new Date().toISOString(),
+            payload: {
+                bridgeVersion: "0.1.0",
+                nodeVersion: process.version
+            }
+        }));
+    });
+
+    ws.on("message", (raw, isBinary) => {
+        if (stopping || socket !== ws) {
+            return;
+        }
+
+        if (isBinary) {
+            rejectConnection(
+                ws,
+                1003,
+                "Binary messages not supported"
+            );
+            return;
+        }
+
+        let parsedJson: unknown;
+
+        try {
+            parsedJson = JSON.parse(
+                raw.toString()
+            );
+        } catch {
+            rejectConnection(
+                ws,
+                1007,
+                "Invalid JSON"
+            );
+            return;
+        }
+
+        const result =
+            GatewayToBridgeSchema.safeParse(
+                parsedJson
+            );
+
+        if (!result.success) {
+            console.warn(
+                "[Bridge] Invalid Gateway response."
+            );
+
+            rejectConnection(
+                ws,
+                1008,
+                "Invalid Gateway response"
+            );
+            return;
+        }
+
+        const message = result.data;
+
+        if (message.type === "bridge.ready") {
+            if (ready) {
+                rejectConnection(
+                    ws,
+                    1008,
+                    "Duplicate handshake"
+                );
+                return;
+            }
+
+            ready = true;
+            reconnectAttempt = 0;
+            clearHandshakeTimer();
+
+            console.log(
+                "[Bridge] Gateway handshake completed."
+            );
+
+            flushPending();
+            return;
+        }
+
+        if (!ready) {
+            rejectConnection(
+                ws,
+                1008,
+                "Handshake required"
+            );
+            return;
+        }
+
+        if (message.type === "bridge.ack") {
+            const delivery = pending.get(
+                message.payload.acknowledgedMessageId
+            );
+
+            if (!delivery) {
+                return;
+            }
+
+            if (
+                message.payload.eventSubMessageId !==
+                delivery.eventSubMessageId
+            ) {
+                console.warn(
+                    "[Bridge] Gateway ACK event ID mismatch."
+                );
+
+                rejectConnection(
+                    ws,
+                    1008,
+                    "Invalid acknowledgement"
+                );
+                return;
+            }
+
+            if (message.payload.accepted) {
+                console.log(
+                    "[Bridge] Gateway persisted:",
+                    delivery.eventSubMessageId
+                );
+
+                finishDelivery(delivery);
+            } else {
+                finishDelivery(
+                    delivery,
+                    new Error(
+                        `Gateway rejected message: ${message.payload.reason ??
+                        "Unknown reason"
+                        }`
+                    )
+                );
+            }
+        }
+    });
+
+    ws.on("error", error => {
+        if (!stopping) {
+            console.error(
+                "[Bridge] Gateway error:",
+                error.message
+            );
+        }
+    });
+
+    ws.on("close", code => {
+        if (socket !== ws) {
+            return;
+        }
+
+        clearHandshakeTimer();
+        ready = false;
+        socket = null;
+
+        for (const delivery of pending.values()) {
+            if (delivery.sentOn === ws) {
+                delivery.sentOn = null;
+            }
+        }
+
+        console.log(
+            "[Bridge] Gateway connection closed:",
+            code
+        );
+
+        if (!stopping) {
+            scheduleReconnect();
+        }
+    });
+}
+
+export function sendChatMessage(
+    chat: ConvertedEventSubChat
+): Promise<void> {
+    if (stopping) {
+        return Promise.reject(
+            new Error(
+                "Gateway client is shutting down."
+            )
+        );
+    }
+
+    if (
+        pending.size >= MAX_PENDING_MESSAGES
+    ) {
+        return Promise.reject(
+            new Error(
+                "Gateway pending message limit reached."
+            )
+        );
+    }
+
+    const messageId = randomUUID();
+
+    const envelope =
+        BridgeToGatewaySchema.parse({
+            protocolVersion: 1,
+            messageId,
+            type: "twitch.chat.message",
+            sentAt: new Date().toISOString(),
+            payload: chat
+        });
+
+    const serialized = JSON.stringify(
+        envelope
+    );
+
+    return new Promise<void>(
+        (resolve, reject) => {
+            const timeout = setTimeout(() => {
+                const delivery =
+                    pending.get(messageId);
+
+                if (delivery) {
+                    finishDelivery(
+                        delivery,
+                        new Error(
+                            "Gateway delivery timed out after 60 seconds."
+                        )
+                    );
+                }
+            }, DELIVERY_TIMEOUT_MS);
+
+            const delivery: PendingDelivery = {
+                messageId,
+                eventSubMessageId:
+                    chat.eventSubMessageId,
+                serialized,
+                resolve,
+                reject,
+                timeout,
+                sentOn: null
+            };
+
+            pending.set(
+                messageId,
+                delivery
+            );
+
+            flushPending();
+        }
+    );
+}
+
+export function closeGatewayClient():
+    Promise<void> {
+    if (shutdownPromise) {
+        return shutdownPromise;
+    }
+
+    stopping = true;
+    ready = false;
+
+    clearReconnectTimer();
+    clearHandshakeTimer();
+
+    for (const delivery of pending.values()) {
+        finishDelivery(
+            delivery,
+            new Error(
+                "Gateway client shutdown."
+            )
+        );
+    }
+
+    shutdownPromise = new Promise<void>(
+        resolve => {
+            const ws = socket;
+
+            if (
+                ws === null ||
+                ws.readyState === WebSocket.CLOSED
+            ) {
+                resolve();
+                return;
+            }
+
+            let settled = false;
+
+            const finish = (): void => {
+                if (settled) {
+                    return;
+                }
+
+                settled = true;
+                clearTimeout(timeout);
+                resolve();
+            };
+
+            const timeout = setTimeout(() => {
+                if (
+                    ws.readyState !== WebSocket.CLOSED
+                ) {
+                    ws.terminate();
+                }
+
+                finish();
+            }, CLOSE_TIMEOUT_MS);
+
+            ws.once("close", finish);
+
+            if (
+                ws.readyState === WebSocket.OPEN
+            ) {
+                ws.close(
+                    1000,
+                    "Bridge shutdown"
+                );
+            } else if (
+                ws.readyState === WebSocket.CONNECTING
+            ) {
+                ws.terminate();
+            }
+        }
+    );
+
+    return shutdownPromise;
+}
+
+connect();

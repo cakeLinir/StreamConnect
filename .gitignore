@@ -20,3 +20,23 @@ Thumbs.db
 
 # Local IDE runtime state
 .sii/
+# Local SQLite runtime databases
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.db
+*.db-shm
+*.db-wal
+
+# Gateway integration-test runtime
+tests/gateway/.runtime/
+
+/data
+# Local development backups
+*.bak
+*.bak.*
+*.phase*.bak
+# Local authentication artifacts
+hud-ticket-response.json
+**/hud-ticket.txt
+**/*ticket-response*.json

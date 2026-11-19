@@ -1,0 +1,448 @@
+
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { existsSync } from "node:fs";
+import { test } from "node:test";
+
+process.env.NODE_ENV = "test";
+
+const root = process.cwd();
+
+async function loadCompiled(name) {
+    const candidates = [
+        resolve(root, `apps/bridge/dist/${name}.js`),
+        resolve(root, `apps/bridge/dist/src/${name}.js`)
+    ];
+
+    const file = candidates.find(existsSync);
+
+    if (!file) {
+        throw new Error(
+            `Compiled module missing: ${name}. Run npm run build.`
+        );
+    }
+
+    return import(pathToFileURL(file).href);
+}
+
+const { TwitchTokenStore } = await loadCompiled(
+    "auth/token-store"
+);
+
+const { EventSubSubscriptionManager } = await loadCompiled(
+    "twitch/eventsub-subscription-manager"
+);
+
+function tokenRecord(id, expiresInMs = 3600000) {
+    const now = Date.now();
+
+    return {
+        streamerId: id,
+        twitchUserId: `twitch-${id}`,
+        twitchLogin: `login_${id}`,
+        accessToken: `access-${id}`,
+        refreshToken: `refresh-${id}`,
+        scopes: ["user:read:chat"],
+        expiresAt: new Date(
+            now + expiresInMs
+        ).toISOString(),
+        updatedAt: new Date(now).toISOString()
+    };
+}
+
+function response(status, data) {
+    return new Response(JSON.stringify(data), {
+        status,
+        headers: {
+            "content-type": "application/json"
+        }
+    });
+}
+
+function successResponse(id) {
+    return response(202, {
+        data: [{
+            id,
+            status: "enabled",
+            type: "channel.chat.message",
+            version: "1"
+        }]
+    });
+}
+
+async function fixture(records = []) {
+    const directory = await mkdtemp(
+        join(tmpdir(), "hkc-eventsub-")
+    );
+
+    const file = join(directory, "tokens.enc");
+    const key = randomBytes(32).toString("hex");
+    const tokens = new TwitchTokenStore(file, key);
+
+    await tokens.load();
+
+    for (const record of records) {
+        await tokens.save(record);
+    }
+
+    const calls = {
+        requests: [],
+        refreshes: [],
+        validations: [],
+        errors: []
+    };
+
+    let fetchHandler = async () =>
+        successResponse("subscription-default");
+
+    const oauth = {
+        async refreshTokens(refreshToken) {
+            calls.refreshes.push(refreshToken);
+
+            return {
+                accessToken: "access-refreshed",
+                refreshToken: "refresh-refreshed",
+                expiresIn: 3600,
+                scopes: ["user:read:chat"]
+            };
+        },
+
+        async validateToken(accessToken) {
+            calls.validations.push(accessToken);
+
+            return {
+                userId: "twitch-alice",
+                login: "login_alice",
+                clientId: "test-client",
+                scopes: ["user:read:chat"],
+                expiresIn: 3600
+            };
+        }
+    };
+
+    const manager = new EventSubSubscriptionManager({
+        clientId: "test-client",
+        tokens,
+        oauth,
+
+        fetchImpl: async (url, options) => {
+            calls.requests.push({
+                url: String(url),
+                options
+            });
+
+            return fetchHandler(url, options);
+        },
+
+        onError(streamerId, error) {
+            calls.errors.push({
+                streamerId,
+                message: error.message
+            });
+        }
+    });
+
+    return {
+        directory,
+        file,
+        key,
+        tokens,
+        manager,
+        calls,
+
+        setFetchHandler(handler) {
+            fetchHandler = handler;
+        },
+
+        async cleanup() {
+            await manager.close();
+            await tokens.close();
+
+            await rm(directory, {
+                recursive: true,
+                force: true
+            });
+        }
+    };
+}
+
+test("01: Register chat subscription", async () => {
+    const f = await fixture([
+        tokenRecord("alice")
+    ]);
+
+    try {
+        f.setFetchHandler(async () =>
+            successResponse("sub-001")
+        );
+
+        const result = await f.manager.registerStreamer(
+            "alice",
+            "session-001"
+        );
+
+        assert.equal(result.subscriptionId, "sub-001");
+        assert.equal(result.sessionId, "session-001");
+        assert.equal(f.calls.requests.length, 1);
+
+        const request = f.calls.requests[0];
+
+        assert.equal(
+            request.url,
+            "https://api.twitch.tv/helix/eventsub/subscriptions"
+        );
+
+        assert.equal(request.options.method, "POST");
+
+        const body = JSON.parse(request.options.body);
+
+        assert.equal(body.type, "channel.chat.message");
+        assert.equal(body.version, "1");
+        assert.equal(
+            body.condition.broadcaster_user_id,
+            "twitch-alice"
+        );
+        assert.equal(
+            body.condition.user_id,
+            "twitch-alice"
+        );
+        assert.equal(
+            body.transport.session_id,
+            "session-001"
+        );
+    } finally {
+        await f.cleanup();
+    }
+});
+
+test("02: Refresh expiring token and persist encrypted", async () => {
+    const f = await fixture([
+        tokenRecord("alice", 1000)
+    ]);
+
+    try {
+        await f.manager.registerStreamer(
+            "alice",
+            "session-refresh"
+        );
+
+        assert.equal(f.calls.refreshes.length, 1);
+        assert.equal(f.calls.validations.length, 1);
+
+        const updated = f.tokens.get("alice");
+
+        assert.equal(
+            updated.accessToken,
+            "access-refreshed"
+        );
+
+        assert.equal(
+            updated.refreshToken,
+            "refresh-refreshed"
+        );
+
+        const encrypted = await readFile(f.file, "utf8");
+
+        assert.equal(
+            encrypted.includes("access-refreshed"),
+            false
+        );
+
+        assert.equal(
+            encrypted.includes("refresh-refreshed"),
+            false
+        );
+
+        await f.tokens.flush();
+    } finally {
+        await f.cleanup();
+    }
+});
+
+test("03: HTTP failures are rejected", async () => {
+    for (const status of [401, 403, 429, 500]) {
+        const f = await fixture([
+            tokenRecord("alice")
+        ]);
+
+        try {
+            f.setFetchHandler(async () =>
+                response(status, {
+                    error: "Test error",
+                    status
+                })
+            );
+
+            await assert.rejects(
+                f.manager.registerStreamer(
+                    "alice",
+                    `session-${status}`
+                ),
+                new RegExp(`HTTP ${status}`)
+            );
+
+            assert.equal(
+                f.manager.getRegistrations().length,
+                0
+            );
+        } finally {
+            await f.cleanup();
+        }
+    }
+});
+
+test("04: Multiple streamers, isolated failure", async () => {
+    const f = await fixture([
+        tokenRecord("alice"),
+        tokenRecord("bob")
+    ]);
+
+    try {
+        f.setFetchHandler(async (_url, options) => {
+            const body = JSON.parse(options.body);
+
+            if (
+                body.condition.broadcaster_user_id ===
+                "twitch-bob"
+            ) {
+                return response(403, {
+                    error: "Forbidden"
+                });
+            }
+
+            return successResponse("sub-alice");
+        });
+
+        const result = await f.manager.registerAll(
+            "session-multiple"
+        );
+
+        assert.equal(result.successful.length, 1);
+        assert.deepEqual(result.failed, ["bob"]);
+
+        assert.equal(
+            result.successful[0].streamerId,
+            "alice"
+        );
+    } finally {
+        await f.cleanup();
+    }
+});
+
+test("05: Planned handover retains subscriptions", async () => {
+    const f = await fixture([
+        tokenRecord("alice")
+    ]);
+
+    try {
+        await f.manager.registerStreamer(
+            "alice",
+            "session-original"
+        );
+
+        await f.manager.onSessionWelcome(
+            "session-handover",
+            true
+        );
+
+        assert.equal(f.calls.requests.length, 1);
+
+        const registrations =
+            f.manager.getRegistrations();
+
+        assert.equal(registrations.length, 1);
+        assert.equal(
+            registrations[0].sessionId,
+            "session-handover"
+        );
+    } finally {
+        await f.cleanup();
+    }
+});
+
+test("06: New session recreates subscriptions", async () => {
+    const f = await fixture([
+        tokenRecord("alice")
+    ]);
+
+    try {
+        let counter = 0;
+
+        f.setFetchHandler(async () => {
+            counter++;
+            return successResponse(`sub-${counter}`);
+        });
+
+        await f.manager.registerStreamer(
+            "alice",
+            "session-old"
+        );
+
+        await f.manager.onSessionWelcome(
+            "session-new",
+            false
+        );
+
+        assert.equal(f.calls.requests.length, 2);
+
+        const registrations =
+            f.manager.getRegistrations();
+
+        assert.equal(registrations.length, 1);
+        assert.equal(
+            registrations[0].subscriptionId,
+            "sub-2"
+        );
+    } finally {
+        await f.cleanup();
+    }
+});
+
+test("07: Duplicate registration is avoided", async () => {
+    const f = await fixture([
+        tokenRecord("alice")
+    ]);
+
+    try {
+        const first = await f.manager.registerStreamer(
+            "alice",
+            "session-same"
+        );
+
+        const second = await f.manager.registerStreamer(
+            "alice",
+            "session-same"
+        );
+
+        assert.deepEqual(first, second);
+        assert.equal(f.calls.requests.length, 1);
+    } finally {
+        await f.cleanup();
+    }
+});
+
+test("08: Shutdown rejects new registrations", async () => {
+    const f = await fixture([
+        tokenRecord("alice")
+    ]);
+
+    try {
+        await f.manager.close();
+
+        await assert.rejects(
+            f.manager.registerStreamer(
+                "alice",
+                "session-after-close"
+            ),
+            /closed/
+        );
+
+        assert.equal(f.calls.requests.length, 0);
+    } finally {
+        await f.cleanup();
+    }
+});
