@@ -46,33 +46,80 @@ namespace HKC.StreamConnect.Client
             if (!_visible)
                 return;
 
-            int visibleRows = Mathf.Max(1, _messages.Count);
-            float windowHeight = 50f + visibleRows * 30f;
+            const float windowX = 20f;
+            const float windowY = 100f;
+            const float windowWidth = 540f;
+            const float textWidth = 510f;
+            const float lineSpacing = 8f;
+
+            GUIStyle messageStyle = new GUIStyle(GUI.skin.label);
+            messageStyle.wordWrap = true;
+            messageStyle.alignment = TextAnchor.UpperLeft;
+
+            float contentHeight = 0f;
+
+            if (_messages.Count == 0)
+            {
+                contentHeight = Mathf.Max(
+                    25f,
+                    messageStyle.CalcHeight(
+                        new GUIContent("Warte auf Twitch-Nachrichten..."),
+                        textWidth
+                    )
+                );
+            }
+            else
+            {
+                foreach (string message in _messages)
+                {
+                    contentHeight += Mathf.Max(
+                        28f,
+                        messageStyle.CalcHeight(
+                            new GUIContent(message),
+                            textWidth
+                        )
+                    ) + lineSpacing;
+                }
+
+                contentHeight -= lineSpacing;
+            }
+
+            float windowHeight = 45f + contentHeight + 10f;
 
             GUI.Box(
-                new Rect(20, 100, 540, windowHeight),
+                new Rect(windowX, windowY, windowWidth, windowHeight),
                 "HKC StreamConnect - Twitch Chat"
             );
 
-            int y = 135;
+            float y = windowY + 35f;
 
             if (_messages.Count == 0)
             {
                 GUI.Label(
-                    new Rect(35, y, 510, 25),
-                    "Warte auf Twitch-Nachrichten..."
+                    new Rect(windowX + 15f, y, textWidth, contentHeight),
+                    "Warte auf Twitch-Nachrichten...",
+                    messageStyle
                 );
                 return;
             }
 
             foreach (string message in _messages)
             {
-                GUI.Label(
-                    new Rect(35, y, 510, 28),
-                    message
+                float messageHeight = Mathf.Max(
+                    28f,
+                    messageStyle.CalcHeight(
+                        new GUIContent(message),
+                        textWidth
+                    )
                 );
 
-                y += 30;
+                GUI.Label(
+                    new Rect(windowX + 15f, y, textWidth, messageHeight),
+                    message,
+                    messageStyle
+                );
+
+                y += messageHeight + lineSpacing;
             }
         }
     }

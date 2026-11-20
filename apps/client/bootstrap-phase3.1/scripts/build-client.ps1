@@ -37,6 +37,7 @@ $argsForCompiler = @(
     "/reference:$(Join-Path $managed 'UnityEngine.CoreModule.dll')",
     "/reference:$(Join-Path $managed 'UnityEngine.IMGUIModule.dll')",
     "/reference:$(Join-Path $managed 'UnityEngine.InputLegacyModule.dll')",
+    "/reference:$(Join-Path $managed 'UnityEngine.TextRenderingModule.dll')",
     (Join-Path $clientRoot 'ModEntry.cs'),
     (Join-Path $clientRoot 'StreamConnectHud.cs'),
     (Join-Path $clientRoot 'StreamConnectConfig.cs'),
