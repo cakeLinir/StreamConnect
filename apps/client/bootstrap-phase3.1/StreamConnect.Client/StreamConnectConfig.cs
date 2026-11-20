@@ -11,6 +11,11 @@ namespace HKC.StreamConnect.Client
         public string ChannelId = "188605284";
         public bool HudVisible = true;
         public int MaxMessages = 8;
+        public int HudX = 20;
+        public int HudY = 100;
+        public int HudWidth = 540;
+        public int MessageLifetimeSeconds = 60;
+        public bool ResetTimerOnNewMessage = false;
 
         public static string ConfigPath
         {
@@ -78,6 +83,29 @@ namespace HKC.StreamConnect.Client
                 throw new InvalidOperationException(
                     "MaxMessages must be between 1 and 30."
                 );
+
+            if (config.HudX < 0 || config.HudX > 10000)
+                throw new InvalidOperationException(
+                    "HudX must be between 0 and 10000."
+                );
+
+            if (config.HudY < 0 || config.HudY > 10000)
+                throw new InvalidOperationException(
+                    "HudY must be between 0 and 10000."
+                );
+
+            if (config.HudWidth < 200 || config.HudWidth > 2000)
+                throw new InvalidOperationException(
+                    "HudWidth must be between 200 and 2000."
+                );
+
+            if (config.MessageLifetimeSeconds < 5 ||
+                config.MessageLifetimeSeconds > 3600)
+            {
+                throw new InvalidOperationException(
+                    "MessageLifetimeSeconds must be between 5 and 3600."
+                );
+            }
 
             Debug.Log("[HKC StreamConnect] Configuration loaded.");
             return config;

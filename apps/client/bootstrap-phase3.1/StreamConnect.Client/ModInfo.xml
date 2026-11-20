@@ -3,7 +3,7 @@
   <Name value="HKC_StreamConnect" />
   <DisplayName value="HKC StreamConnect" />
   <Description value="HKC StreamConnect client bootstrap for 7 Days to Die." />
-  <Author value="HKC" />
+  <Author value="hundekuchen" />
   <Version value="0.1.0.0" />
   <Website value="https://hundekuchenlive.de" />
   <SkipWithAntiCheat value="true" />
