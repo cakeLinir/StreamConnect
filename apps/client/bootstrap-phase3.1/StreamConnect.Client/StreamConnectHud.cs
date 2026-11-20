@@ -1,14 +1,28 @@
-﻿using System.Collections.Generic;
+using System.Collections.Generic;
 using UnityEngine;
 
 namespace HKC.StreamConnect.Client
 {
     public sealed class StreamConnectHud : MonoBehaviour
     {
-        private const int MaxMessages = 8;
+        private int _maxMessages = 8;
 
         private readonly Queue<string> _messages = new Queue<string>();
         private bool _visible = true;
+
+        public void ApplyConfiguration(StreamConnectConfig config)
+        {
+            if (config == null)
+                throw new System.ArgumentNullException("config");
+
+            _visible = config.HudVisible;
+            _maxMessages = config.MaxMessages;
+
+            while (_messages.Count > _maxMessages)
+                _messages.Dequeue();
+
+            Debug.Log("[HKC StreamConnect] HUD configuration applied.");
+        }
 
         public void AddChatMessage(string message)
         {
@@ -17,7 +31,7 @@ namespace HKC.StreamConnect.Client
 
             _messages.Enqueue(message);
 
-            while (_messages.Count > MaxMessages)
+            while (_messages.Count > _maxMessages)
                 _messages.Dequeue();
         }
 

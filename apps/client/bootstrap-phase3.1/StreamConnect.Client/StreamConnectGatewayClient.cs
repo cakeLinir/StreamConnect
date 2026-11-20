@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Net.WebSockets;
@@ -13,8 +13,7 @@ namespace HKC.StreamConnect.Client
 {
     public sealed class StreamConnectGatewayClient : MonoBehaviour
     {
-        private const string GatewayUrl = "ws://127.0.0.1:3004/hud";
-        private const string ChannelId = "188605284";
+        private StreamConnectConfig _config;
 
         private readonly object _queueLock = new object();
         private readonly Queue<string> _pendingChat = new Queue<string>();
@@ -42,6 +41,20 @@ namespace HKC.StreamConnect.Client
         private void Start()
         {
             _hud = GetComponent<StreamConnectHud>();
+
+            try
+            {
+                _config = StreamConnectConfig.Load();
+
+                if (_hud != null)
+                    _hud.ApplyConfiguration(_config);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogError(
+                    "[HKC StreamConnect] Configuration loading failed: " + ex
+                );
+            }
         }
 
         private void Update()
@@ -72,7 +85,7 @@ namespace HKC.StreamConnect.Client
 
         private void StartConnection()
         {
-            if (_destroyed)
+            if (_destroyed || _config == null)
                 return;
 
             if (_socket != null && _socket.State == WebSocketState.Open)
@@ -129,7 +142,7 @@ namespace HKC.StreamConnect.Client
                 QueueLog("Connecting to gateway...");
 
                 await socket.ConnectAsync(
-                    new Uri(GatewayUrl),
+                    new Uri(_config.GatewayUrl),
                     cancellationToken
                 ).ConfigureAwait(false);
 
@@ -210,7 +223,7 @@ namespace HKC.StreamConnect.Client
                         await SendAsync(
                             socket,
                             "channel.selection.set",
-                            new { channelIds = new[] { ChannelId } },
+                            new { channelIds = new[] { _config.ChannelId } },
                             cancellationToken
                         ).ConfigureAwait(false);
 
@@ -227,7 +240,7 @@ namespace HKC.StreamConnect.Client
 
                         if (ids == null ||
                             ids.Count != 1 ||
-                            ids[0].Value<string>() != ChannelId)
+                            ids[0].Value<string>() != _config.ChannelId)
                         {
                             throw new InvalidOperationException(
                                 "Gateway returned unexpected channel selection."
@@ -235,7 +248,7 @@ namespace HKC.StreamConnect.Client
                         }
 
                         channelSelected = true;
-                        QueueLog("Channel selection confirmed: " + ChannelId);
+                        QueueLog("Channel selection confirmed: " + _config.ChannelId);
                     }
                     else if (type == "chat.message")
                     {
@@ -251,7 +264,7 @@ namespace HKC.StreamConnect.Client
                         if (string.IsNullOrWhiteSpace(deliveryId) ||
                             author == null ||
                             channel == null ||
-                            channel.Value<string>("id") != ChannelId)
+                            channel.Value<string>("id") != _config.ChannelId)
                         {
                             throw new InvalidOperationException(
                                 "Invalid chat message."

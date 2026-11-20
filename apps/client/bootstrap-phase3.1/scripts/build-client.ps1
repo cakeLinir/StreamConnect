@@ -39,6 +39,7 @@ $argsForCompiler = @(
     "/reference:$(Join-Path $managed 'UnityEngine.InputLegacyModule.dll')",
     (Join-Path $clientRoot 'ModEntry.cs'),
     (Join-Path $clientRoot 'StreamConnectHud.cs'),
+    (Join-Path $clientRoot 'StreamConnectConfig.cs'),
     (Join-Path $clientRoot 'StreamConnectGatewayClient.cs')
 )
 Write-Host '[HKC] Compiling against installed 7DTD assemblies...' -ForegroundColor Cyan
