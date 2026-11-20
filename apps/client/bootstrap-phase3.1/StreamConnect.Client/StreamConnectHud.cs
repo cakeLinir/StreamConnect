@@ -46,8 +46,11 @@ namespace HKC.StreamConnect.Client
             if (!_visible)
                 return;
 
+            int visibleRows = Mathf.Max(1, _messages.Count);
+            float windowHeight = 50f + visibleRows * 30f;
+
             GUI.Box(
-                new Rect(20, 100, 540, 300),
+                new Rect(20, 100, 540, windowHeight),
                 "HKC StreamConnect - Twitch Chat"
             );
 
