@@ -42,6 +42,10 @@ namespace HKC.StreamConnect.Client
             Debug.Log("[HKC StreamConnect] HUD configuration applied.");
         }
 
+        public void ToggleVisibility()
+        {
+            _visible = !_visible;
+        }
         public void AddChatMessage(string message)
         {
             if (string.IsNullOrEmpty(message))
@@ -84,8 +88,7 @@ namespace HKC.StreamConnect.Client
         {
             RemoveExpiredMessages(Time.unscaledTime);
 
-            if (Input.GetKeyDown(KeyCode.F8))
-                _visible = !_visible;
+
         }
 
         private void OnGUI()

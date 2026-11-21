@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using UnityEngine;
 
 namespace HKC.StreamConnect.Client
@@ -13,6 +13,8 @@ namespace HKC.StreamConnect.Client
                 UnityEngine.Object.DontDestroyOnLoad(hudObject);
                 hudObject.AddComponent<StreamConnectHud>();
                 hudObject.AddComponent<StreamConnectGatewayClient>();
+                hudObject.AddComponent<StreamConnectInputController>();
+                hudObject.AddComponent<StreamConnectMenu>();
 
                 Debug.Log("[HKC StreamConnect] Phase 3.2 HUD initialized successfully.");
             }

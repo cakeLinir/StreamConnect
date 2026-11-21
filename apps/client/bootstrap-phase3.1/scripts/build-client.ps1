@@ -7,7 +7,8 @@ Set-StrictMode -Version Latest
 $projectRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $clientRoot = Join-Path $projectRoot 'StreamConnect.Client'
 $managed = Join-Path $GamePath '7DaysToDie_Data\Managed'
-foreach ($name in @('mscorlib.dll','System.dll','System.Core.dll','Newtonsoft.Json.dll','netstandard.dll','Assembly-CSharp.dll','UnityEngine.CoreModule.dll','UnityEngine.IMGUIModule.dll','UnityEngine.InputLegacyModule.dll')) {
+
+foreach ($name in @('mscorlib.dll','System.dll','System.Core.dll','Newtonsoft.Json.dll','netstandard.dll','Assembly-CSharp.dll','InControl.dll','UnityEngine.CoreModule.dll','UnityEngine.IMGUIModule.dll','UnityEngine.InputLegacyModule.dll')) {
     $path = Join-Path $managed $name
     if (-not (Test-Path -LiteralPath $path)) { throw "Missing game assembly: $path" }
 }
@@ -34,6 +35,7 @@ $argsForCompiler = @(
     "/reference:$(Join-Path $managed 'Newtonsoft.Json.dll')",
     "/reference:$(Join-Path $managed 'netstandard.dll')",
     "/reference:$(Join-Path $managed 'Assembly-CSharp.dll')",
+    "/reference:$(Join-Path $managed 'InControl.dll')",
     "/reference:$(Join-Path $managed 'UnityEngine.CoreModule.dll')",
     "/reference:$(Join-Path $managed 'UnityEngine.IMGUIModule.dll')",
     "/reference:$(Join-Path $managed 'UnityEngine.InputLegacyModule.dll')",
@@ -41,7 +43,9 @@ $argsForCompiler = @(
     (Join-Path $clientRoot 'ModEntry.cs'),
     (Join-Path $clientRoot 'StreamConnectHud.cs'),
     (Join-Path $clientRoot 'StreamConnectConfig.cs'),
-    (Join-Path $clientRoot 'StreamConnectGatewayClient.cs')
+    (Join-Path $clientRoot 'StreamConnectGatewayClient.cs'),
+    (Join-Path $clientRoot 'StreamConnectMenu.cs'),
+    (Join-Path $clientRoot 'StreamConnectInputController.cs')
 )
 Write-Host '[HKC] Compiling against installed 7DTD assemblies...' -ForegroundColor Cyan
 & dotnet @argsForCompiler
