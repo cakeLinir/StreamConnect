@@ -1,4 +1,12 @@
+import {
+    readHudResourcePolicy,
+    validateHudResourcePolicy,
+    type HudResourcePolicy
+} from "../resource-policy.js";
+
 import { randomUUID } from "node:crypto";
+import type { DeviceStore } from "../auth/device-store.js";
+import { HudAccessPolicy } from "../auth/hud-access-policy.js";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { WebSocket, WebSocketServer } from "ws";
@@ -24,8 +32,13 @@ import type {
 } from "../messaging/message-store.js";
 
 import type {
-    DeliveryStore
+    DeliveryStore,
+    ReplayCursor
 } from "../messaging/delivery-store.js";
+
+import type {
+    ChannelRegistryStore
+} from "../auth/channel-registry-store.js";
 
 import { HudAckTracker } from "../messaging/hud-ack-tracker.js";
 import { createHudMessageId } from "../messaging/hud-message-id.js";
@@ -35,7 +48,9 @@ import type {
 } from "../filters/hud-filter-store.js";
 
 export interface HudServerOptions {
+    resourcePolicy?: Readonly<HudResourcePolicy>;
     ticketStore: HudTicketStore;
+    deviceStore?: DeviceStore;
     authorizationStore?: ChannelAuthorizationStore;
     messageStore?: MessageStore;
     deliveryStore?: DeliveryStore;
@@ -43,6 +58,7 @@ export interface HudServerOptions {
     ackTimeoutMs?: number;
     maxSessionAttempts?: number;
     filterStore?: HudFilterStore;
+    channelRegistry?: ChannelRegistryStore;
 }
 
 type SessionState = "CONNECTED" | "AUTHENTICATED" | "READY";
@@ -59,7 +75,23 @@ const DEFAULT_ACK_TIMEOUT_MS = 10_000;
 const DEFAULT_MAX_SESSION_ATTEMPTS = 3;
 const MAX_SESSION_ACK_HISTORY = 1000;
 
+// Hard per-session limits for delivery bookkeeping.
+const MAX_SESSION_TRACKED_DELIVERIES = 1000;
+const MAX_SESSION_ATTEMPT_ENTRIES = 1000;
+const MAX_SESSION_RETRY_ENTRIES = 1000;
+
+// Allow a controlled WebSocket close before forced termination.
+const SESSION_CAPACITY_CLOSE_GRACE_MS = 5_000;
+
 export async function startHudServer(options: HudServerOptions) {
+    const resourcePolicy = options.resourcePolicy
+        ? validateHudResourcePolicy(options.resourcePolicy)
+        : readHudResourcePolicy();
+
+    const maxSessionMs =
+        resourcePolicy.maxSessionHours * 60 * 60 * 1000;
+
+    let closing = false;
     const ackTimeoutMs =
         options.ackTimeoutMs ?? DEFAULT_ACK_TIMEOUT_MS;
 
@@ -96,6 +128,12 @@ export async function startHudServer(options: HudServerOptions) {
     });
 
     const authenticated = new Map<WebSocket, HudTicketIdentity>();
+
+    const accessPolicy = new HudAccessPolicy(
+        options.deviceStore,
+        options.authorizationStore,
+        options.channelRegistry
+    );
     const selections = new Map<WebSocket, readonly string[]>();
     const ackTrackers = new Map<WebSocket, HudAckTracker>();
     const readySessions = new Set<WebSocket>();
@@ -112,17 +150,190 @@ export async function startHudServer(options: HudServerOptions) {
 
     // Persistiert nur innerhalb der WebSocket-Sitzung.
     // Ein Kanalwechsel darf diesen ZÃ¤hler nicht lÃ¶schen.
+    interface SessionAttemptEntry {
+        eventSubMessageId: string;
+        attempts: number;
+    }
+
     const sessionAttemptCounts = new Map<
         WebSocket,
-        Map<string, number>
+        Map<string, SessionAttemptEntry>
     >();
+
+    interface ReplayState {
+        cursor: ReplayCursor | null;
+        requested: boolean;
+        scanning: boolean;
+        immediate: ReturnType<typeof setImmediate> | null;
+    }
+
+    const replayStates = new Map<WebSocket, ReplayState>();
+
+    function closeForSessionCapacity(ws: WebSocket): void {
+        if (ws.readyState !== WebSocket.OPEN) {
+            return;
+        }
+
+        clearReplayState(ws);
+
+        const trackerSize = ackTrackers.get(ws)?.size() ?? 0;
+        const attemptSize = sessionAttemptCounts.get(ws)?.size ?? 0;
+        const retrySize = retries.get(ws)?.size ?? 0;
+
+        console.warn(
+            "[Gateway] HUD session delivery capacity reached:",
+            JSON.stringify({
+                trackedDeliveries: trackerSize,
+                attemptEntries: attemptSize,
+                retryEntries: retrySize,
+                trackedLimit: MAX_SESSION_TRACKED_DELIVERIES,
+                attemptLimit: MAX_SESSION_ATTEMPT_ENTRIES,
+                retryLimit: MAX_SESSION_RETRY_ENTRIES
+            })
+        );
+
+        const forceCloseTimer = setTimeout(() => {
+            if (ws.readyState !== WebSocket.CLOSED) {
+                ws.terminate();
+            }
+        }, SESSION_CAPACITY_CLOSE_GRACE_MS);
+
+        forceCloseTimer.unref();
+
+        ws.once("close", () => {
+            clearTimeout(forceCloseTimer);
+        });
+
+        try {
+            ws.close(1013, "Session delivery capacity reached");
+        } catch {
+            clearTimeout(forceCloseTimer);
+            ws.terminate();
+        }
+    }
+
+    function hasSessionDeliveryCapacity(
+        ws: WebSocket,
+        messageId: string
+    ): boolean {
+        const tracker = ackTrackers.get(ws);
+        const counts = sessionAttemptCounts.get(ws);
+        const entries = retries.get(ws);
+
+        if (!tracker || !counts || !entries) {
+            return false;
+        }
+
+        const trackerFull =
+            tracker.size() >= MAX_SESSION_TRACKED_DELIVERIES;
+
+        const attemptsFull =
+            !counts.has(messageId) &&
+            counts.size >= MAX_SESSION_ATTEMPT_ENTRIES;
+
+        const retriesFull =
+            !entries.has(messageId) &&
+            entries.size >= MAX_SESSION_RETRY_ENTRIES;
+
+        if (trackerFull || attemptsFull || retriesFull) {
+            closeForSessionCapacity(ws);
+            return false;
+        }
+
+        return true;
+    }
+
+    function activeDeliveryCount(ws: WebSocket): number {
+        let count = 0;
+
+        for (const entry of retries.get(ws)?.values() ?? []) {
+            if (entry.timer !== null) {
+                count++;
+            }
+        }
+
+        return count;
+    }
+
+    function clearReplayState(ws: WebSocket): void {
+        const state = replayStates.get(ws);
+
+        if (state?.immediate) {
+            clearImmediate(state.immediate);
+        }
+
+        replayStates.delete(ws);
+    }
+
+    function canQueueOutput(
+        ws: WebSocket,
+        serialized: string
+    ): boolean {
+        if (ws.readyState !== WebSocket.OPEN) {
+            return false;
+        }
+
+        // Maximum unmasked server WebSocket frame header.
+        const frameOverhead = 10;
+
+        const messageBytes =
+            Buffer.byteLength(serialized, "utf8");
+
+        const projectedBytes =
+            ws.bufferedAmount +
+            messageBytes +
+            frameOverhead;
+
+        if (
+            projectedBytes >
+            resourcePolicy.maxBufferedBytes
+        ) {
+            console.warn(
+                "[Gateway] HUD output buffer limit exceeded:",
+                JSON.stringify({
+                    bufferedBytes: ws.bufferedAmount,
+                    messageBytes,
+                    projectedBytes,
+                    limitBytes:
+                        resourcePolicy.maxBufferedBytes
+                })
+            );
+
+            // Do not enqueue another frame on a
+            // connection that cannot drain its output.
+            ws.terminate();
+
+            return false;
+        }
+
+        return true;
+    }
 
     function send(
         ws: WebSocket,
         message: GatewayToClientMessage
     ): void {
-        if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify(message));
+        if (ws.readyState !== WebSocket.OPEN) {
+            return;
+        }
+
+        const serialized = JSON.stringify(message);
+
+        if (!canQueueOutput(ws, serialized)) {
+            return;
+        }
+
+        try {
+            ws.send(serialized, error => {
+                if (
+                    error &&
+                    ws.readyState !== WebSocket.CLOSED
+                ) {
+                    ws.terminate();
+                }
+            });
+        } catch {
+            ws.terminate();
         }
     }
 
@@ -150,6 +361,30 @@ export async function startHudServer(options: HudServerOptions) {
         >;
     }
 
+    function isChannelPublic(channelId: string): boolean {
+        return options.channelRegistry?.isPublic(channelId) === true;
+    }
+
+    function isStoredMessageCurrent(
+        channelId: string,
+        stored: {
+            channelId: string | null;
+            publicationGeneration: number | null;
+        }
+    ): boolean {
+        const current = options.channelRegistry?.get(channelId);
+
+        return (
+            current?.isPublic === true &&
+            stored.channelId === channelId &&
+            Number.isSafeInteger(stored.publicationGeneration) &&
+            stored.publicationGeneration !== null &&
+            stored.publicationGeneration >= 1 &&
+            stored.publicationGeneration ===
+                current.publicationGeneration
+        );
+    }
+
     function getActiveChannels(recipientId: string): string[] {
         const store = options.authorizationStore;
 
@@ -170,7 +405,9 @@ export async function startHudServer(options: HudServerOptions) {
             const selected = selections.get(ws) ?? [];
 
             for (const channelId of selected) {
-                if (store.isAuthorized(recipientId, channelId)) {
+                if (
+                    accessPolicy.canAccessChannel(identity, channelId)
+                ) {
                     activeChannels.add(channelId);
                 }
             }
@@ -183,12 +420,16 @@ export async function startHudServer(options: HudServerOptions) {
         ws: WebSocket,
         messageId: string
     ): number {
-        return sessionAttemptCounts.get(ws)?.get(messageId) ?? 0;
+        return sessionAttemptCounts
+            .get(ws)
+            ?.get(messageId)
+            ?.attempts ?? 0;
     }
 
     function recordSessionAttempt(
         ws: WebSocket,
-        messageId: string
+        messageId: string,
+        eventSubMessageId: string
     ): number {
         const counts = sessionAttemptCounts.get(ws);
 
@@ -196,11 +437,85 @@ export async function startHudServer(options: HudServerOptions) {
             throw new Error("HUD session attempt store unavailable.");
         }
 
-        const next = (counts.get(messageId) ?? 0) + 1;
+        if (
+            !counts.has(messageId) &&
+            counts.size >= MAX_SESSION_ATTEMPT_ENTRIES
+        ) {
+            throw new Error(
+                "HUD session attempt capacity exceeded."
+            );
+        }
 
-        counts.set(messageId, next);
+        const existing = counts.get(messageId);
+
+        if (
+            existing &&
+            existing.eventSubMessageId !== eventSubMessageId
+        ) {
+            throw new Error("HUD session delivery identity mismatch.");
+        }
+
+        const next = (existing?.attempts ?? 0) + 1;
+
+        counts.set(messageId, {
+            eventSubMessageId,
+            attempts: next
+        });
 
         return next;
+    }
+
+    function rememberHandledAck(
+        ws: WebSocket,
+        messageId: string
+    ): void {
+        const history = acknowledgedInSession.get(ws);
+
+        if (!history) {
+            return;
+        }
+
+        history.add(messageId);
+
+        while (history.size > MAX_SESSION_ACK_HISTORY) {
+            const oldest = history.values().next().value;
+
+            if (oldest === undefined) {
+                break;
+            }
+
+            history.delete(oldest);
+        }
+    }
+
+    function retireExpiredDelivery(
+        ws: WebSocket,
+        entry: RetryEntry
+    ): void {
+        if (getSessionAttempts(ws, entry.protocolMessageId) > 0) {
+            rememberHandledAck(ws, entry.protocolMessageId);
+        }
+
+        removeTrackedDelivery(ws, entry);
+
+        sessionAttemptCounts
+            .get(ws)
+            ?.delete(entry.protocolMessageId);
+    }
+
+    function retireTerminalSessionAttempt(
+        ws: WebSocket,
+        recipientId: string,
+        messageId: string,
+        attempt: SessionAttemptEntry
+    ): void {
+        retireExpiredDelivery(ws, {
+            recipientId,
+            eventSubMessageId: attempt.eventSubMessageId,
+            protocolMessageId: messageId,
+            attempts: attempt.attempts,
+            timer: null
+        });
     }
 
     function clearRetry(
@@ -220,9 +535,13 @@ export async function startHudServer(options: HudServerOptions) {
         }
 
         entries?.delete(messageId);
+
+        scheduleReplay(ws);
     }
 
     function clearSessionRetries(ws: WebSocket): void {
+        clearReplayState(ws);
+
         const entries = retries.get(ws);
 
         if (entries) {
@@ -266,7 +585,18 @@ export async function startHudServer(options: HudServerOptions) {
                 JSON.parse(stored.payloadJson)
             );
 
-            return parsed.success ? parsed.data : null;
+            if (!parsed.success) {
+                return null;
+            }
+
+            if (!isStoredMessageCurrent(
+                parsed.data.channel.id,
+                stored
+            )) {
+                return null;
+            }
+
+            return parsed.data;
         } catch {
             return null;
         }
@@ -309,8 +639,8 @@ export async function startHudServer(options: HudServerOptions) {
 
         return (
             (selections.get(ws) ?? []).includes(chat.channel.id) &&
-            store.isAuthorized(
-                entry.recipientId,
+            accessPolicy.canAccessChannel(
+                identity,
                 chat.channel.id
             ) &&
             !isChatExcluded(
@@ -361,6 +691,21 @@ export async function startHudServer(options: HudServerOptions) {
             return false;
         }
 
+        const outgoing: GatewayToClientMessage = {
+            protocolVersion: PROTOCOL_VERSION,
+            messageId: entry.protocolMessageId,
+            type: "chat.message",
+            sentAt: new Date().toISOString(),
+            payload: chat
+        };
+
+        const serialized = JSON.stringify(outgoing);
+
+        if (!canQueueOutput(ws, serialized)) {
+            removeTrackedDelivery(ws, entry);
+            return false;
+        }
+
         if (
             !deliveryStore.recordAttempt(
                 entry.recipientId,
@@ -373,19 +718,14 @@ export async function startHudServer(options: HudServerOptions) {
 
         entry.attempts = recordSessionAttempt(
             ws,
-            entry.protocolMessageId
+            entry.protocolMessageId,
+            entry.eventSubMessageId
         );
 
-        const outgoing: GatewayToClientMessage = {
-            protocolVersion: PROTOCOL_VERSION,
-            messageId: entry.protocolMessageId,
-            type: "chat.message",
-            sentAt: new Date().toISOString(),
-            payload: chat
-        };
+
 
         try {
-            ws.send(JSON.stringify(outgoing), error => {
+            ws.send(serialized, error => {
                 if (!error) {
                     return;
                 }
@@ -418,6 +758,8 @@ export async function startHudServer(options: HudServerOptions) {
         entry.timer = setTimeout(() => {
             entry.timer = null;
 
+            try {
+
             if (
                 retries.get(ws)?.get(entry.protocolMessageId) !== entry
             ) {
@@ -429,14 +771,25 @@ export async function startHudServer(options: HudServerOptions) {
                 entry.eventSubMessageId
             );
 
+            if (
+                options.messageStore &&
+                !options.messageStore.getMessage(
+                    entry.eventSubMessageId
+                )
+            ) {
+                retireExpiredDelivery(ws, entry);
+                return;
+            }
+
             if (!latest) {
                 removeTrackedDelivery(ws, entry);
                 return;
             }
 
             if (latest.status === "acknowledged") {
-                // Eine andere Sitzung hat bestÃ¤tigt.
-                // Den Tracker fÃ¼r ein verspÃ¤tetes ACK behalten.
+                // Preserve late ACK recognition without retaining
+                // the completed delivery in active session state.
+                retireExpiredDelivery(ws, entry);
                 return;
             }
 
@@ -453,152 +806,335 @@ export async function startHudServer(options: HudServerOptions) {
                 return;
             }
 
-            sendDelivery(ws, entry);
+                sendDelivery(ws, entry);
+            } catch (error) {
+                console.error(
+                    "[Gateway] HUD retry processing failed:",
+                    error instanceof Error
+                        ? error.name
+                        : "UnknownError"
+                );
+
+                clearReplayState(ws);
+
+                if (ws.readyState !== WebSocket.CLOSED) {
+                    ws.terminate();
+                }
+            } finally {
+                scheduleReplay(ws);
+            }
         }, ackTimeoutMs);
 
         return true;
     }
 
-    function deliverPending(recipientId: string): number {
+    function scheduleReplay(
+        ws: WebSocket,
+        restart = false
+    ): void {
+        if (
+            closing ||
+            ws.readyState !== WebSocket.OPEN ||
+            !readySessions.has(ws)
+        ) {
+            return;
+        }
+
+        let state = replayStates.get(ws);
+
+        if (!state) {
+            state = {
+                cursor: null,
+                requested: false,
+                scanning: false,
+                immediate: null
+            };
+
+            replayStates.set(ws, state);
+        }
+
+        if (restart) {
+            state.requested = true;
+        }
+
+        if (
+            state.immediate ||
+            (!state.scanning && !state.requested) ||
+            activeDeliveryCount(ws) >= resourcePolicy.maxInflight
+        ) {
+            return;
+        }
+
+        const scheduledState = state;
+
+        scheduledState.immediate = setImmediate(() => {
+            scheduledState.immediate = null;
+
+            if (replayStates.get(ws) !== scheduledState) {
+                return;
+            }
+
+            try {
+                processReplayBatch(ws, scheduledState);
+            } catch (error) {
+                console.error(
+                    "[Gateway] HUD replay scheduler failed:",
+                    error
+                );
+
+                clearReplayState(ws);
+                ws.terminate();
+            }
+        });
+    }
+
+    function processReplayBatch(
+        ws: WebSocket,
+        state: ReplayState
+    ): void {
+        const identity = authenticated.get(ws);
         const messageStore = options.messageStore;
         const deliveryStore = options.deliveryStore;
         const authorizationStore = options.authorizationStore;
 
+        const tracker = ackTrackers.get(ws);
+        const sessionRetries = retries.get(ws);
+        const selected = selections.get(ws) ?? [];
+
         if (
+            closing ||
+            ws.readyState !== WebSocket.OPEN ||
+            !readySessions.has(ws) ||
+            !identity ||
+            !accessPolicy.isIdentityActive(identity) ||
             !messageStore ||
             !deliveryStore ||
-            !authorizationStore
+            !authorizationStore ||
+            !tracker ||
+            !sessionRetries ||
+            selected.length === 0
         ) {
-            return 0;
+            clearReplayState(ws);
+            return;
         }
 
-        let delivered = 0;
+        if (!state.scanning) {
+            if (!state.requested) {
+                return;
+            }
 
-        for (const [ws, identity] of authenticated) {
+            state.requested = false;
+            state.cursor = null;
+            state.scanning = true;
+        }
+
+        let active = activeDeliveryCount(ws);
+
+        if (active >= resourcePolicy.maxInflight) {
+            return;
+        }
+
+        const recipientId = identity.recipientId;
+
+        const pending = deliveryStore.readReplayPage(
+            recipientId,
+            selected,
+            state.cursor,
+            resourcePolicy.replayBatchSize
+        );
+
+        let processed = 0;
+
+        for (const delivery of pending) {
             if (
-                identity.recipientId !== recipientId ||
+                closing ||
                 ws.readyState !== WebSocket.OPEN ||
-                !readySessions.has(ws)
+                active >= resourcePolicy.maxInflight
             ) {
-                continue;
+                break;
             }
 
-            const selected = selections.get(ws) ?? [];
-            const tracker = ackTrackers.get(ws);
-            const sessionRetries = retries.get(ws);
+            // Advance only after selecting an actual row for processing.
+            state.cursor = {
+                createdAt: delivery.createdAt,
+                eventSubMessageId: delivery.eventSubMessageId
+            };
 
-            if (
-                !tracker ||
-                !sessionRetries ||
-                selected.length === 0
-            ) {
-                continue;
-            }
+            processed++;
 
-            const pending = deliveryStore.readPending(
+        const stored = messageStore.getMessage(
+            delivery.eventSubMessageId
+        );
+
+        if (!stored) {
+            continue;
+        }
+
+        let payload: unknown;
+
+        try {
+            payload = JSON.parse(stored.payloadJson);
+        } catch {
+            continue;
+        }
+
+        const parsed = ChatMessageSchema.safeParse(payload);
+
+        if (!parsed.success) {
+            continue;
+        }
+
+        const channelId = parsed.data.channel.id;
+
+        if (!isStoredMessageCurrent(channelId, stored)) {
+            continue;
+        }
+
+        if (
+            isChatExcluded(
                 recipientId,
-                100
+                channelId,
+                parsed.data.author.id
+            )
+        ) {
+            continue;
+        }
+
+        if (
+            !selected.includes(channelId) ||
+            !accessPolicy.canAccessChannel(
+                identity,
+                channelId
+            )
+        ) {
+            continue;
+        }
+
+        const messageId = createHudMessageId(
+            recipientId,
+            delivery.eventSubMessageId
+        );
+
+        if (
+            sessionRetries.has(messageId) ||
+            tracker.get(messageId, recipientId)
+        ) {
+            continue;
+        }
+
+        // Entscheidend: Auch nach Entfernung eines
+        // Retry-Eintrags bleibt das Sitzungslimit erhalten.
+        if (
+            getSessionAttempts(ws, messageId) >=
+            maxSessionAttempts
+        ) {
+            continue;
+        }
+
+        // Existing delivery and retry checks have already passed.
+        // Never allocate additional session state beyond capacity.
+        if (!hasSessionDeliveryCapacity(ws, messageId)) {
+            return;
+        }
+
+        if (!tracker.track({
+            recipientId,
+            eventSubMessageId:
+                delivery.eventSubMessageId,
+            protocolMessageId: messageId
+        })) {
+            continue;
+        }
+
+        const entry: RetryEntry = {
+            recipientId,
+            eventSubMessageId:
+                delivery.eventSubMessageId,
+            protocolMessageId: messageId,
+            attempts: getSessionAttempts(ws, messageId),
+            timer: null
+        };
+
+        sessionRetries.set(messageId, entry);
+
+            if (sendDelivery(ws, entry)) {
+                active++;
+            }
+        }
+
+        if (
+            processed === pending.length &&
+            pending.length < resourcePolicy.replayBatchSize
+        ) {
+            state.scanning = false;
+            state.cursor = null;
+        }
+
+        scheduleReplay(ws);
+    }
+
+    function deliverPending(recipientId: string): void {
+        for (const [ws, identity] of authenticated) {
+            if (identity.recipientId === recipientId) {
+                scheduleReplay(ws, true);
+            }
+        }
+    }
+
+    function refreshChannelPublication(channelId: string): void {
+        if (isChannelPublic(channelId)) {
+            return;
+        }
+
+        for (const [ws, selected] of selections) {
+            if (!selected.includes(channelId)) {
+                continue;
+            }
+
+            const remaining = selected.filter(
+                id => id !== channelId
             );
 
-            for (const delivery of pending) {
-                const stored = messageStore.getMessage(
-                    delivery.eventSubMessageId
-                );
+            clearReplayState(ws);
+            selections.set(ws, remaining);
 
-                if (!stored) {
-                    continue;
-                }
-
-                let payload: unknown;
-
-                try {
-                    payload = JSON.parse(stored.payloadJson);
-                } catch {
-                    continue;
-                }
-
-                const parsed = ChatMessageSchema.safeParse(payload);
-
-                if (!parsed.success) {
-                    continue;
-                }
-
-                const channelId = parsed.data.channel.id;
-
-                if (
-                    isChatExcluded(
-                        recipientId,
-                        channelId,
-                        parsed.data.author.id
-                    )
-                ) {
-                    continue;
-                }
-
-                if (
-                    !selected.includes(channelId) ||
-                    !authorizationStore.isAuthorized(
-                        recipientId,
-                        channelId
-                    )
-                ) {
-                    continue;
-                }
-
-                const messageId = createHudMessageId(
-                    recipientId,
-                    delivery.eventSubMessageId
-                );
-
-                if (
-                    sessionRetries.has(messageId) ||
-                    tracker.get(messageId, recipientId)
-                ) {
-                    continue;
-                }
-
-                // Entscheidend: Auch nach Entfernung eines
-                // Retry-Eintrags bleibt das Sitzungslimit erhalten.
-                if (
-                    getSessionAttempts(ws, messageId) >=
-                    maxSessionAttempts
-                ) {
-                    continue;
-                }
-
-                if (!tracker.track({
-                    recipientId,
-                    eventSubMessageId:
-                        delivery.eventSubMessageId,
-                    protocolMessageId: messageId
-                })) {
-                    continue;
-                }
-
-                const entry: RetryEntry = {
-                    recipientId,
-                    eventSubMessageId:
-                        delivery.eventSubMessageId,
-                    protocolMessageId: messageId,
-                    attempts: getSessionAttempts(ws, messageId),
-                    timer: null
-                };
-
-                sessionRetries.set(messageId, entry);
-
-                if (sendDelivery(ws, entry)) {
-                    delivered++;
+            for (const entry of [
+                ...(retries.get(ws)?.values() ?? [])
+            ]) {
+                if (!isDeliveryAllowed(ws, entry)) {
+                    removeTrackedDelivery(ws, entry);
                 }
             }
-        }
 
-        return delivered;
+            send(
+                ws,
+                envelope("channel.selection.updated", {
+                    channelIds: remaining
+                })
+            );
+
+            scheduleReplay(ws, true);
+        }
     }
 
     server.on("upgrade", (request, socket, head) => {
         if (request.url !== "/hud") {
             socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
             socket.destroy();
+            return;
+        }
+
+        if (
+            closing ||
+            wss.clients.size >= resourcePolicy.maxConnections
+        ) {
+            socket.end(
+                "HTTP/1.1 503 Service Unavailable\r\n" +
+                "Connection: close\r\n" +
+                "Retry-After: 5\r\n" +
+                "Content-Length: 0\r\n\r\n"
+            );
+
             return;
         }
 
@@ -609,6 +1145,35 @@ export async function startHudServer(options: HudServerOptions) {
 
     wss.on("connection", ws => {
         let state: SessionState = "CONNECTED";
+
+        const sessionStartedAt = Date.now();
+        let sessionCloseTimer:
+            ReturnType<typeof setTimeout> | undefined;
+
+        function expireSession(): void {
+            if (ws.readyState !== WebSocket.OPEN) {
+                return;
+            }
+
+            ws.close(1000, "Maximum session lifetime reached");
+
+            // Ensure that an unresponsive peer cannot
+            // retain connection capacity indefinitely.
+            sessionCloseTimer = setTimeout(() => {
+                if (ws.readyState !== WebSocket.CLOSED) {
+                    ws.terminate();
+                }
+            }, 5000);
+
+            sessionCloseTimer.unref();
+        }
+
+        const sessionLifetimeTimer = setTimeout(
+            expireSession,
+            maxSessionMs
+        );
+
+        sessionLifetimeTimer.unref();
 
         let timeout:
             | ReturnType<typeof setTimeout>
@@ -634,6 +1199,16 @@ export async function startHudServer(options: HudServerOptions) {
         armTimeout("Authentication timeout");
 
         ws.on("message", (raw, isBinary) => {
+            if (ws.readyState !== WebSocket.OPEN) {
+                return;
+            }
+
+            if (
+                Date.now() - sessionStartedAt >= maxSessionMs
+            ) {
+                expireSession();
+                return;
+            }
             if (isBinary) {
                 ws.close(1008, "Binary messages forbidden");
                 return;
@@ -658,6 +1233,18 @@ export async function startHudServer(options: HudServerOptions) {
 
             const message = result.data;
 
+            if (state !== "CONNECTED") {
+                const currentIdentity = authenticated.get(ws);
+
+                if (
+                    !currentIdentity ||
+                    !accessPolicy.isIdentityActive(currentIdentity)
+                ) {
+                    ws.close(1008, "Device authorization expired");
+                    return;
+                }
+            }
+
             if (state === "CONNECTED") {
                 if (message.type !== "auth.authenticate") {
                     ws.close(1008, "Authentication required");
@@ -668,8 +1255,26 @@ export async function startHudServer(options: HudServerOptions) {
                     message.payload.ticket
                 );
 
-                if (!identity) {
+                if (!identity || !accessPolicy.isIdentityActive(identity)) {
                     ws.close(1008, "Authentication failed");
+                    return;
+                }
+
+                let deviceConnections = 0;
+
+                for (const existing of authenticated.values()) {
+                    if (
+                        existing.recipientId === identity.recipientId
+                    ) {
+                        deviceConnections++;
+                    }
+                }
+
+                if (
+                    deviceConnections >=
+                    resourcePolicy.maxConnectionsPerDevice
+                ) {
+                    ws.close(1008, "Device connection limit reached");
                     return;
                 }
 
@@ -736,9 +1341,8 @@ export async function startHudServer(options: HudServerOptions) {
                     if (
                         scope === "channel" &&
                         (
-                            !options.authorizationStore ||
-                            !options.authorizationStore.isAuthorized(
-                                recipientId,
+                            !accessPolicy.canAccessChannel(
+                                identity,
                                 channelId!
                             )
                         )
@@ -814,8 +1418,13 @@ export async function startHudServer(options: HudServerOptions) {
 
                     // Nach dem Entfernen eines Filters kÃ¶nnen
                     // weiterhin ausstehende Nachrichten zugestellt werden.
-                    if (message.type === "filter.user.remove") {
-                        deliverPending(recipientId);
+                    if (message.type !== "filter.list.get") {
+                        for (const [client, clientIdentity] of authenticated) {
+                            if (clientIdentity.recipientId === recipientId) {
+                                clearReplayState(client);
+                                scheduleReplay(client, true);
+                            }
+                        }
                     }
                 } catch (error) {
                     console.error(
@@ -832,6 +1441,43 @@ export async function startHudServer(options: HudServerOptions) {
                         })
                     );
                 }
+
+                return;
+            }
+
+            if (message.type === "channel.list.get") {
+                const identity = authenticated.get(ws);
+
+                if (
+                    !identity ||
+                    !accessPolicy.isIdentityActive(identity)
+                ) {
+                    ws.close(1008, "Authentication required");
+                    return;
+                }
+
+                const channels = (
+                    options.channelRegistry?.listPublic() ?? []
+                )
+                    .filter(channel =>
+                        accessPolicy.canAccessChannel(
+                            identity,
+                            channel.channelId
+                        )
+                    )
+                    .map(channel => ({
+                        channelId: channel.channelId,
+                        channelLogin: channel.channelLogin,
+                        displayName: channel.displayName
+                    }));
+
+                send(
+                    ws,
+                    envelope(
+                        "channel.list.updated",
+                        { channels }
+                    )
+                );
 
                 return;
             }
@@ -853,15 +1499,37 @@ export async function startHudServer(options: HudServerOptions) {
                 ];
 
                 if (
-                    !store.validateSelection(
-                        identity.recipientId,
-                        requestedChannels
-                    )
+                    identity.kind === "device"
+                        ? !accessPolicy.validateSelection(
+                            identity,
+                            requestedChannels
+                        )
+                        : !store.validateSelection(
+                            identity.recipientId,
+                            requestedChannels
+                        )
                 ) {
                     ws.close(1008, "Channel not authorized");
                     return;
                 }
 
+                if (
+                    requestedChannels.some(
+                        channelId => !isChannelPublic(channelId)
+                    )
+                ) {
+                    send(
+                        ws,
+                        envelope("error", {
+                            code: "CHANNEL_NOT_AUTHORIZED",
+                            message: "Channel is not publicly available.",
+                            retryable: false
+                        })
+                    );
+                    return;
+                }
+
+                clearReplayState(ws);
                 selections.set(ws, requestedChannels);
 
                 for (
@@ -915,6 +1583,25 @@ export async function startHudServer(options: HudServerOptions) {
                     return;
                 }
 
+                if (
+                    options.messageStore &&
+                    !options.messageStore.getMessage(
+                        tracked.eventSubMessageId
+                    ) &&
+                    getSessionAttempts(ws, messageId) > 0
+                ) {
+                    retireExpiredDelivery(ws, {
+                        recipientId: identity.recipientId,
+                        eventSubMessageId:
+                            tracked.eventSubMessageId,
+                        protocolMessageId: messageId,
+                        attempts: 0,
+                        timer: null
+                    });
+
+                    return;
+                }
+
                 const acknowledged = deliveryStore.acknowledge(
                     identity.recipientId,
                     tracked.eventSubMessageId
@@ -941,19 +1628,13 @@ export async function startHudServer(options: HudServerOptions) {
                     timer: null
                 });
 
-                const history = acknowledgedInSession.get(ws);
+                rememberHandledAck(ws, messageId);
 
-                if (history) {
-                    history.add(messageId);
-
-                    if (history.size > MAX_SESSION_ACK_HISTORY) {
-                        const oldest = history.values().next().value;
-
-                        if (oldest !== undefined) {
-                            history.delete(oldest);
-                        }
-                    }
-                }
+                // The recipient delivery is acknowledged in SQLite.
+                // It can no longer be replayed as a pending delivery.
+                sessionAttemptCounts
+                    .get(ws)
+                    ?.delete(messageId);
 
                 return;
             }
@@ -972,6 +1653,11 @@ export async function startHudServer(options: HudServerOptions) {
         });
 
         ws.on("close", () => {
+            clearTimeout(sessionLifetimeTimer);
+
+            if (sessionCloseTimer) {
+                clearTimeout(sessionCloseTimer);
+            }
             if (timeout) {
                 clearTimeout(timeout);
             }
@@ -997,6 +1683,77 @@ export async function startHudServer(options: HudServerOptions) {
         });
     });
 
+    let lastTerminalAttemptCleanup = 0;
+
+    const identityCheckTimer = setInterval(() => {
+        const now = Date.now();
+
+        if (
+            options.messageStore &&
+            now - lastTerminalAttemptCleanup >= 60_000
+        ) {
+            lastTerminalAttemptCleanup = now;
+
+            try {
+                for (const [ws, counts] of sessionAttemptCounts) {
+                    const identity = authenticated.get(ws);
+
+                    if (!identity) {
+                        continue;
+                    }
+
+                    for (const [messageId, attempt] of counts) {
+                        const stored =
+                            options.messageStore.getMessage(
+                                attempt.eventSubMessageId
+                            );
+
+                        if (!stored) {
+                            retireTerminalSessionAttempt(
+                                ws,
+                                identity.recipientId,
+                                messageId,
+                                attempt
+                            );
+
+                            continue;
+                        }
+
+                        const delivery =
+                            options.deliveryStore?.getDelivery(
+                                identity.recipientId,
+                                attempt.eventSubMessageId
+                            );
+
+                        if (delivery?.status === "acknowledged") {
+                            retireTerminalSessionAttempt(
+                                ws,
+                                identity.recipientId,
+                                messageId,
+                                attempt
+                            );
+                        }
+
+                        // Pending attempts must survive selection
+                        // changes, filtering and exhausted retries.
+                    }
+                }
+            } catch {
+                console.error(
+                    "[HUD] Terminal session attempt cleanup failed."
+                );
+            }
+        }
+
+        for (const [ws, identity] of authenticated) {
+            if (!accessPolicy.isIdentityActive(identity)) {
+                ws.terminate();
+            }
+        }
+    }, 1000);
+
+    identityCheckTimer.unref();
+
     const address = server.address() as AddressInfo;
 
     return {
@@ -1004,8 +1761,11 @@ export async function startHudServer(options: HudServerOptions) {
         authenticated,
         getActiveChannels,
         deliverPending,
+        refreshChannelPublication,
 
         async close(): Promise<void> {
+            closing = true;
+            clearInterval(identityCheckTimer);
             for (const client of wss.clients) {
                 clearSessionRetries(client);
                 client.terminate();

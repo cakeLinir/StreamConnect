@@ -8,6 +8,7 @@ import {
 import type { AddressInfo } from "node:net";
 
 import { TwitchOAuthService } from "./twitch-oauth-service.js";
+import type { TwitchOAuthResult } from "./twitch-oauth-service.js";
 
 export interface OAuthHttpServerOptions {
     service: TwitchOAuthService;
@@ -16,6 +17,7 @@ export interface OAuthHttpServerOptions {
     callbackPath: string;
     setupKey: string;
     setupStreamerId: string;
+    onAccountLinked?: (account: TwitchOAuthResult) => void;
 }
 
 export class OAuthHttpServer {
@@ -160,6 +162,15 @@ export class OAuthHttpServer {
             console.log(
                 `[Bridge] Twitch account linked: ${result.twitchLogin}`
             );
+
+            try {
+                this.options.onAccountLinked?.(result);
+            } catch (error) {
+                console.error(
+                    "[Bridge] Channel registration notification failed:",
+                    error instanceof Error ? error.message : "Unknown error"
+                );
+            }
 
             this.send(
                 response,

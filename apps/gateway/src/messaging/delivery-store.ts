@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import { readRetentionPolicy } from "./retention-service.js";
 
 export type DeliveryStatus = "pending" | "acknowledged";
 
@@ -13,8 +14,23 @@ export interface HudDelivery {
     acknowledgedAt: string | null;
 }
 
+export interface ReplayCursor {
+    createdAt: string;
+    eventSubMessageId: string;
+}
+
 export class DeliveryStore {
     private readonly db: DatabaseSync;
+
+    private readonly chatRetentionMs =
+        readRetentionPolicy().chatRetentionHours *
+        60 * 60 * 1000;
+
+    private chatCutoff(): string {
+        return new Date(
+            Date.now() - this.chatRetentionMs
+        ).toISOString();
+    }
 
     constructor(databasePath: string) {
         const absolutePath = resolve(databasePath);
@@ -145,6 +161,99 @@ export class DeliveryStore {
             ORDER BY created_at ASC, eventsub_message_id ASC
             LIMIT ?
         `).all(recipientId, limit) as unknown as HudDelivery[];
+    }
+
+    readReplayPage(
+        recipientId: string,
+        channelIds: readonly string[],
+        cursor: ReplayCursor | null = null,
+        limit = 100
+    ): HudDelivery[] {
+        if (
+            !Number.isSafeInteger(limit) ||
+            limit < 1 ||
+            limit > 1000
+        ) {
+            throw new RangeError(
+                "Replay batch limit must be between 1 and 1000."
+            );
+        }
+
+        const selectedChannels = [...new Set(channelIds)];
+
+        if (selectedChannels.length === 0) {
+            return [];
+        }
+
+        if (
+            selectedChannels.length > 100 ||
+            selectedChannels.some(
+                id => typeof id !== "string" ||
+                    !id.trim() ||
+                    id.length > 128
+            )
+        ) {
+            throw new Error("Invalid replay channel selection.");
+        }
+
+        const placeholders = selectedChannels
+            .map(() => "?")
+            .join(", ");
+
+        const cursorCondition = cursor
+            ? `
+                AND (
+                    d.created_at > ?
+                    OR (
+                        d.created_at = ?
+                        AND d.eventsub_message_id > ?
+                    )
+                )
+            `
+            : "";
+
+        const parameters: (string | number)[] = [
+            recipientId,
+            ...selectedChannels
+        ];
+
+        if (cursor) {
+            parameters.push(
+                cursor.createdAt,
+                cursor.createdAt,
+                cursor.eventSubMessageId
+            );
+        }
+
+        parameters.push(this.chatCutoff(), limit);
+
+        return this.db.prepare(`
+            SELECT
+                d.recipient_id AS recipientId,
+                d.eventsub_message_id AS eventSubMessageId,
+                d.delivery_status AS status,
+                d.attempt_count AS attemptCount,
+                d.created_at AS createdAt,
+                d.acknowledged_at AS acknowledgedAt
+            FROM hud_message_deliveries AS d
+            INNER JOIN incoming_chat_messages AS m
+                ON m.eventsub_message_id = d.eventsub_message_id
+            INNER JOIN twitch_channel_registry AS c
+                ON c.channel_id = m.channel_id
+            WHERE d.recipient_id = ?
+                AND d.delivery_status = 'pending'
+                AND c.is_public = 1
+                AND m.publication_generation >= 1
+                AND m.publication_generation =
+                    c.publication_generation
+                AND m.channel_id IN (${placeholders})
+                ${cursorCondition}
+                AND m.received_at > ?
+            ORDER BY
+                d.created_at ASC,
+                d.eventsub_message_id ASC
+            LIMIT ?
+        `).all(...parameters) as unknown as HudDelivery[];
     }
 
     countPending(recipientId: string): number {

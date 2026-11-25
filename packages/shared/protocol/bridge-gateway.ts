@@ -17,6 +17,15 @@ export type BridgeToGatewayMessage =
         }
     >
     | ProtocolEnvelope<
+        "channel.register",
+        {
+            channelId: string;
+            channelLogin: string;
+            displayName: string;
+            ownerTwitchId: string;
+        }
+    >
+    | ProtocolEnvelope<
         "twitch.chat.message",
         {
             eventSubMessageId: string;
@@ -48,6 +57,14 @@ export type GatewayToBridgeMessage =
         "bridge.ready",
         {
             gatewayVersion: string;
+        }
+    >
+    | ProtocolEnvelope<
+        "channel.register.result",
+        {
+            acknowledgedMessageId: string;
+            accepted: boolean;
+            reason: string | null;
         }
     >
     | ProtocolEnvelope<

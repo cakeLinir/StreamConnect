@@ -36,7 +36,17 @@ export interface HudFilterTarget {
 /**
  * Messages sent from the game client to the gateway.
  */
+export interface HudAvailableChannel {
+    channelId: string;
+    channelLogin: string;
+    displayName: string;
+}
+
 export type ClientToGatewayMessage =
+    | ProtocolEnvelope<
+        "channel.list.get",
+        Record<string, never>
+    >
     | ProtocolEnvelope<
         "auth.authenticate",
         {
@@ -88,6 +98,12 @@ export type ClientToGatewayMessage =
  * Messages sent from the gateway to the game client.
  */
 export type GatewayToClientMessage =
+    | ProtocolEnvelope<
+        "channel.list.updated",
+        {
+            channels: HudAvailableChannel[];
+        }
+    >
     | ProtocolEnvelope<
         "auth.result",
         {

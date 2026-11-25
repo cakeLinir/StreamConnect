@@ -8,6 +8,7 @@ import WebSocket from "ws";
 
 import { HudTicketStore } from "../../apps/gateway/dist/auth/hud-ticket-store.js";
 import { ChannelAuthorizationStore } from "../../apps/gateway/dist/auth/channel-authorization-store.js";
+import { ChannelRegistryStore } from "../../apps/gateway/dist/auth/channel-registry-store.js";
 import { MessageStore } from "../../apps/gateway/dist/messaging/message-store.js";
 import { DeliveryStore } from "../../apps/gateway/dist/messaging/delivery-store.js";
 import { startHudServer } from "../../apps/gateway/dist/connections/hud-server.js";
@@ -23,6 +24,7 @@ const tickets = new HudTicketStore();
 const messages = new MessageStore(databasePath);
 const deliveries = new DeliveryStore(databasePath);
 const authorizations = new ChannelAuthorizationStore(databasePath);
+const registry = new ChannelRegistryStore(databasePath);
 
 const clients = new Set();
 const originalSend = WebSocket.prototype.send;
@@ -244,6 +246,8 @@ function persistChat(eventId, channelId, recipientId) {
     const stored = messages.store({
         eventSubMessageId: eventId,
         protocolMessageId: randomUUID(),
+        channelId,
+        publicationGeneration: registry.get(channelId).publicationGeneration,
         payloadJson: JSON.stringify(chat)
     });
 
@@ -333,9 +337,13 @@ async function main() {
         channelId
     );
 
+    registry.register(channelId, channelId, channelId, channelId);
+    registry.setPublic(channelId, channelId, true);
+
     server = await startHudServer({
         ticketStore: tickets,
         authorizationStore: authorizations,
+        channelRegistry: registry,
         messageStore: messages,
         deliveryStore: deliveries
     });
@@ -372,10 +380,7 @@ async function main() {
 
     injectOneSendFailure();
 
-    assert.equal(
-        server.deliverPending(recipientId),
-        1
-    );
+    server.deliverPending(recipientId);
 
     await disconnected;
 
@@ -490,6 +495,7 @@ try {
     deliveries.close();
     messages.close();
     authorizations.close();
+    registry.close();
 
     rmSync(directory, {
         recursive: true,

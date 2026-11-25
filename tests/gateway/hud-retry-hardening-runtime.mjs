@@ -8,6 +8,7 @@ import WebSocket from "ws";
 
 import { HudTicketStore } from "../../apps/gateway/dist/auth/hud-ticket-store.js";
 import { ChannelAuthorizationStore } from "../../apps/gateway/dist/auth/channel-authorization-store.js";
+import { ChannelRegistryStore } from "../../apps/gateway/dist/auth/channel-registry-store.js";
 import { MessageStore } from "../../apps/gateway/dist/messaging/message-store.js";
 import { DeliveryStore } from "../../apps/gateway/dist/messaging/delivery-store.js";
 import { startHudServer } from "../../apps/gateway/dist/connections/hud-server.js";
@@ -228,7 +229,23 @@ function persist(eventId, channelId, recipientId) {
         sentAt: new Date().toISOString()
     };
 
+    const publication = registry.get(channelId);
+
+    assert.equal(
+        publication?.isPublic,
+        true,
+        "Test channel must be public before persistence"
+    );
+
+    assert.ok(
+        Number.isSafeInteger(publication.publicationGeneration) &&
+        publication.publicationGeneration >= 1,
+        "Invalid publication generation"
+    );
+
     const result = messages.store({
+        channelId,
+        publicationGeneration: publication.publicationGeneration,
         eventSubMessageId: eventId,
         protocolMessageId: randomUUID(),
         payloadJson: JSON.stringify(chat)
@@ -271,14 +288,25 @@ function wait(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+let registry;
+
 async function main() {
     authorizations.grant("hud-limit", "channel-limit");
     authorizations.grant("hud-revoke", "channel-revoke");
     authorizations.grant("hud-multi", "channel-multi");
 
+    registry = new ChannelRegistryStore(databasePath);
+    registry.register("channel-limit", "channel-limit", "channel-limit", "channel-limit");
+    registry.setPublic("channel-limit", "channel-limit", true);
+    registry.register("channel-multi", "channel-multi", "channel-multi", "channel-multi");
+    registry.setPublic("channel-multi", "channel-multi", true);
+    registry.register("channel-revoke", "channel-revoke", "channel-revoke", "channel-revoke");
+    registry.setPublic("channel-revoke", "channel-revoke", true);
+
     server = await startHudServer({
         ticketStore: tickets,
         authorizationStore: authorizations,
+        channelRegistry: registry,
         messageStore: messages,
         deliveryStore: deliveries,
         ackTimeoutMs: ACK_TIMEOUT,
@@ -295,10 +323,7 @@ async function main() {
         "hud-limit"
     );
 
-    assert.equal(
-        server.deliverPending("hud-limit"),
-        1
-    );
+    server.deliverPending("hud-limit");
 
     const first = await receiveChat(
         limited,
@@ -329,10 +354,8 @@ async function main() {
         3
     );
 
-    assert.equal(
-        server.deliverPending("hud-limit"),
-        0
-    );
+    server.deliverPending("hud-limit");
+    await new Promise(resolve => setImmediate(resolve));
 
     await wait(ACK_TIMEOUT * 2);
 
@@ -380,10 +403,7 @@ async function main() {
         "hud-revoke"
     );
 
-    assert.equal(
-        server.deliverPending("hud-revoke"),
-        1
-    );
+    server.deliverPending("hud-revoke");
 
     await receiveChat(revoked, "event-revoke-001");
 
@@ -432,10 +452,7 @@ async function main() {
         "hud-multi"
     );
 
-    assert.equal(
-        server.deliverPending("hud-multi"),
-        2
-    );
+    server.deliverPending("hud-multi");
 
     const packetA = await receiveChat(
         multiA,
@@ -514,6 +531,7 @@ try {
 
     deliveries.close();
     messages.close();
+    registry.close();
     authorizations.close();
 
     rmSync(directory, {

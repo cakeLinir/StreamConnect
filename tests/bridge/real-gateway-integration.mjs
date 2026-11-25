@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -15,6 +16,13 @@ import {
 } from "@hkc/streamconnect-shared";
 
 const ROOT = process.cwd();
+
+const releaseVersion = JSON.parse(
+    readFileSync(
+        resolve(ROOT, "apps/gateway/package.json"),
+        "utf8"
+    )
+).version;
 const SECRET = randomBytes(48).toString("hex");
 const TIMEOUT = 10000;
 
@@ -76,7 +84,11 @@ function startProcess(entry, env) {
         {
             cwd: ROOT,
             env: {
-                ...process.env,
+                ...Object.fromEntries(
+                    Object.entries(process.env).filter(([key]) =>
+                        !/^(GATEWAY_|BRIDGE_|TWITCH_|STREAMCONNECT_|NODE_ENV$|NODE_OPTIONS$)/i.test(key)
+                    )
+                ),
                 NODE_ENV: "test",
                 BRIDGE_GATEWAY_SECRET: SECRET,
                 ...env
@@ -313,7 +325,13 @@ let bridge = null;
 let testSocket = null;
 
 try {
-    const port = await freePort();
+    const ports = new Set();
+
+    while (ports.size < 3) {
+        ports.add(await freePort());
+    }
+
+    const [port, hudPort, deviceAuthPort] = [...ports];
     const databasePath = join(
         directory,
         "gateway.sqlite"
@@ -323,6 +341,8 @@ try {
         "apps/gateway/dist/index.js",
         {
             GATEWAY_BRIDGE_PORT: String(port),
+            GATEWAY_HUD_PORT: String(hudPort),
+            GATEWAY_DEVICE_AUTH_PORT: String(deviceAuthPort),
             GATEWAY_DATABASE_PATH: databasePath,
             GATEWAY_TEST_SHUTDOWN_STDIN: "true"
         }
@@ -390,7 +410,7 @@ try {
 
             assert.equal(
                 hello.payload.gatewayVersion,
-                "0.1.0"
+                releaseVersion
             );
 
             const eventId = "event-" + randomUUID();

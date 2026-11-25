@@ -1,8 +1,9 @@
-﻿import { randomBytes, createHash } from "node:crypto";
+import { randomBytes, createHash } from "node:crypto";
 
 export interface HudTicketIdentity {
     recipientId: string;
     streamerId: string;
+    kind?: "legacy" | "device";
 }
 
 interface StoredTicket {

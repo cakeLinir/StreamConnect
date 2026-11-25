@@ -1,20 +1,19 @@
-﻿import assert from "node:assert/strict";
+import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { MessageStore } from "../../apps/gateway/dist/messaging/message-store.js";
 import { DeliveryStore } from "../../apps/gateway/dist/messaging/delivery-store.js";
 import { readChatQueue } from "../../apps/gateway/dist/messaging/queue-reader.js";
 import { planDeliveries } from "../../apps/gateway/dist/messaging/delivery-planner.js";
 
-const directory = "./tests/gateway/.runtime";
-const databasePath = `${directory}/planner-test.sqlite`;
+const directory = mkdtempSync(
+    join(tmpdir(), "hkc-delivery-planner-")
+);
 
-mkdirSync(directory, { recursive: true });
-
-for (const suffix of ["", "-wal", "-shm"]) {
-    rmSync(databasePath + suffix, { force: true });
-}
+const databasePath = join(directory, "planner-test.sqlite");
 
 const messageStore = new MessageStore(databasePath);
 const deliveryStore = new DeliveryStore(databasePath);
@@ -112,6 +111,16 @@ try {
     console.error("FAIL -", error);
     process.exitCode = 1;
 } finally {
-    deliveryStore.close();
-    messageStore.close();
+    try {
+        deliveryStore.close();
+    } finally {
+        try {
+            messageStore.close();
+        } finally {
+            rmSync(directory, {
+                recursive: true,
+                force: true
+            });
+        }
+    }
 }

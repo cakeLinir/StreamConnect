@@ -290,6 +290,7 @@ async function portResponds(port) {
 function oauthEnvironment(port, suffix) {
     return {
         BRIDGE_OAUTH_ENABLED: "true",
+        STREAMCONNECT_BOOTSTRAP_STREAMER_ID: "123456789",
         BRIDGE_OAUTH_HOST: "127.0.0.1",
         BRIDGE_OAUTH_PORT: String(port),
         TWITCH_CLIENT_ID: "local-test-client",
@@ -384,7 +385,19 @@ try {
             try {
                 assert.match(
                     scenario.bridge.output(),
-                    /Bridge v0\.1\.0 gestartet/
+                    new RegExp(
+    "Bridge v" +
+    JSON.parse(
+        (await import("node:fs")).readFileSync(
+            new URL(
+                "../../apps/bridge/package.json",
+                import.meta.url
+            ),
+            "utf8"
+        )
+    ).version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") +
+    " gestartet"
+)
                 );
 
                 const result = await requestShutdown(

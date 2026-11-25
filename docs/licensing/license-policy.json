@@ -1,0 +1,69 @@
+{
+    "schemaVersion":  1,
+    "product":  "HKC StreamConnect",
+    "release":  "0.1.0-beta.1",
+    "rightsHolder":  "Justin Barth",
+    "status":  "PRODUCT_DECISIONS_CONFIRMED",
+    "implementationStatus":  "PLANNED",
+    "license":  {
+                    "model":  "PROPRIETARY",
+                    "sourceAvailability":  "PRIVATE",
+                    "distribution":  "AUTHORIZED_SOURCES_ONLY",
+                    "duration":  "PERPETUAL",
+                    "scope":  "DEVICE",
+                    "maximumActiveDevices":  1,
+                    "activation":  "MANUAL"
+                },
+    "billing":  {
+                    "model":  "ONE_TIME_PURCHASE",
+                    "currency":  "EUR",
+                    "purchasePriceCents":  2499,
+                    "recurringLicenseFees":  false,
+                    "taxTreatment":  "PENDING",
+                    "paymentMethods":  [
+
+                                       ]
+                },
+    "trial":  {
+                  "enabled":  true,
+                  "days":  14,
+                  "durationMilliseconds":  1209600000,
+                  "startsAt":  "FIRST_DEVICE_REGISTRATION",
+                  "automaticPurchase":  false,
+                  "serverAuthoritative":  true
+              },
+    "deviceTransfer":  {
+                           "mode":  "PAID",
+                           "priceCents":  null,
+                           "activation":  "MANUAL",
+                           "preserveEntitlement":  true,
+                           "deactivatePreviousBinding":  true,
+                           "exceptions":  "PENDING"
+                       },
+    "updates":  {
+                    "scope":  "ALL_FUTURE_VERSIONS",
+                    "additionalLicenseFee":  false
+                },
+    "onlineService":  {
+                          "duration":  "DURATION_OF_PRODUCT_OPERATION",
+                          "discontinuationTerms":  "PENDING_LEGAL_REVIEW"
+                      },
+    "technicalRequirements":  {
+                                  "serverSideValidation":  true,
+                                  "separateDeviceAuthentication":  true,
+                                  "preserveEntitlementOnCredentialRenewal":  true,
+                                  "administrativeAuditLog":  true,
+                                  "trialAbusePrevention":  true,
+                                  "activeSessionEntitlementEnforcement":  true
+                              },
+    "approvals":  {
+                      "productDecisionsConfirmed":  true,
+                      "technicalImplementationCompleted":  false,
+                      "thirdPartyLicenseReviewCompleted":  false,
+                      "twitchCommercialReviewCompleted":  false,
+                      "privacyReviewCompleted":  false,
+                      "legalReviewCompleted":  false,
+                      "commercialReleaseAuthorized":  false
+                  },
+    "runtimeConfiguration":  false
+}

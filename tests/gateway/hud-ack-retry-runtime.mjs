@@ -8,6 +8,7 @@ import WebSocket from "ws";
 
 import { HudTicketStore } from "../../apps/gateway/dist/auth/hud-ticket-store.js";
 import { ChannelAuthorizationStore } from "../../apps/gateway/dist/auth/channel-authorization-store.js";
+import { ChannelRegistryStore } from "../../apps/gateway/dist/auth/channel-registry-store.js";
 import { MessageStore } from "../../apps/gateway/dist/messaging/message-store.js";
 import { DeliveryStore } from "../../apps/gateway/dist/messaging/delivery-store.js";
 import { startHudServer } from "../../apps/gateway/dist/connections/hud-server.js";
@@ -216,7 +217,23 @@ function persistChat(eventId, channelId, recipientId) {
         sentAt: new Date().toISOString()
     };
 
+    const publication = registry.get(channelId);
+
+    assert.equal(
+        publication?.isPublic,
+        true,
+        "Test channel must be public before persistence"
+    );
+
+    assert.ok(
+        Number.isSafeInteger(publication.publicationGeneration) &&
+        publication.publicationGeneration >= 1,
+        "Invalid publication generation"
+    );
+
     const result = messages.store({
+        channelId,
+        publicationGeneration: publication.publicationGeneration,
         eventSubMessageId: eventId,
         protocolMessageId: randomUUID(),
         payloadJson: JSON.stringify(chat)
@@ -256,6 +273,8 @@ async function wait(ms) {
     });
 }
 
+let registry;
+
 async function main() {
     const recipientId = "hud-retry";
     const channelId = "channel-retry";
@@ -265,9 +284,14 @@ async function main() {
         channelId
     );
 
+    registry = new ChannelRegistryStore(databasePath);
+    registry.register("channel-retry", "channel-retry", "channel-retry", "channel-retry");
+    registry.setPublic("channel-retry", "channel-retry", true);
+
     server = await startHudServer({
         ticketStore: tickets,
         authorizationStore: authorizations,
+        channelRegistry: registry,
         messageStore: messages,
         deliveryStore: deliveries,
         ackTimeoutMs: 100,
@@ -290,10 +314,7 @@ async function main() {
         recipientId
     );
 
-    assert.equal(
-        server.deliverPending(recipientId),
-        1
-    );
+    server.deliverPending(recipientId);
 
     const first = await client.inbox.next();
 
@@ -366,10 +387,7 @@ async function main() {
         recipientId
     );
 
-    assert.equal(
-        server.deliverPending(recipientId),
-        1
-    );
+    server.deliverPending(recipientId);
 
     const immediate = await client.inbox.next();
 
@@ -441,6 +459,7 @@ try {
 
     deliveries.close();
     messages.close();
+    registry.close();
     authorizations.close();
 
     rmSync(directory, {

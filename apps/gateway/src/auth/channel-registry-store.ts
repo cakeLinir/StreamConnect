@@ -1,4 +1,4 @@
-﻿import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 
@@ -8,6 +8,7 @@ export interface RegisteredChannel {
     displayName: string;
     ownerTwitchId: string;
     isPublic: boolean;
+    publicationGeneration: number;
     registeredAt: string;
     updatedAt: string;
 }
@@ -18,6 +19,7 @@ interface ChannelRow {
     displayName: string;
     ownerTwitchId: string;
     isPublic: number;
+    publicationGeneration: number;
     registeredAt: string;
     updatedAt: string;
 }
@@ -53,6 +55,21 @@ export class ChannelRegistryStore {
             CREATE INDEX IF NOT EXISTS idx_twitch_channel_registry_public
             ON twitch_channel_registry(is_public, channel_login);
         `);
+
+        const columns = this.db.prepare(
+            "PRAGMA table_info(twitch_channel_registry)"
+        ).all() as { name: string }[];
+
+        if (!columns.some(column =>
+            column.name === "publication_generation"
+        )) {
+            this.db.exec(`
+                ALTER TABLE twitch_channel_registry
+                ADD COLUMN publication_generation
+                INTEGER NOT NULL DEFAULT 0
+                CHECK (publication_generation >= 0);
+            `);
+        }
     }
 
     register(
@@ -131,13 +148,18 @@ export class ChannelRegistryStore {
 
         const result = this.db.prepare(`
             UPDATE twitch_channel_registry
-            SET is_public = ?, updated_at = ?
-            WHERE channel_id = ? AND owner_twitch_id = ?
+            SET is_public = ?,
+                publication_generation = publication_generation + 1,
+                updated_at = ?
+            WHERE channel_id = ?
+              AND owner_twitch_id = ?
+              AND is_public <> ?
         `).run(
             isPublic ? 1 : 0,
             new Date().toISOString(),
             channelId,
-            authenticatedOwnerTwitchId
+            authenticatedOwnerTwitchId,
+            isPublic ? 1 : 0
         );
 
         return result.changes === 1;
@@ -153,6 +175,7 @@ export class ChannelRegistryStore {
                 display_name AS displayName,
                 owner_twitch_id AS ownerTwitchId,
                 is_public AS isPublic,
+                publication_generation AS publicationGeneration,
                 registered_at AS registeredAt,
                 updated_at AS updatedAt
             FROM twitch_channel_registry
@@ -170,6 +193,7 @@ export class ChannelRegistryStore {
                 display_name AS displayName,
                 owner_twitch_id AS ownerTwitchId,
                 is_public AS isPublic,
+                publication_generation AS publicationGeneration,
                 registered_at AS registeredAt,
                 updated_at AS updatedAt
             FROM twitch_channel_registry

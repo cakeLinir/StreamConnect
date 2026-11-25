@@ -1,3 +1,4 @@
+import { APP_VERSION } from "../version.js";
 
 import { createServer, type Server } from "node:http";
 import { timingSafeEqual, randomUUID } from "node:crypto";
@@ -63,8 +64,32 @@ export type PersistedChatHandler = (
     channelId: string
 ) => void;
 
+export type PublicationResolver = (
+    channelId: string
+) => number | null;
+
+export type ChannelRegistrationHandler = (
+    channelId: string,
+    channelLogin: string,
+    displayName: string,
+    ownerTwitchId: string
+) => void;
+
+
+
 export interface GatewayRuntime {
-    setPersistedChatHandler(handler: PersistedChatHandler | null): void;
+    setPersistedChatHandler(
+        handler: PersistedChatHandler | null
+    ): void;
+
+    setChannelRegistrationHandler(
+        handler: ChannelRegistrationHandler | null
+    ): void;
+
+    setPublicationResolver(
+        resolver: PublicationResolver | null
+    ): void;
+
     readonly messageStore: MessageStore;
     close(): Promise<void>;
 }
@@ -79,15 +104,17 @@ export async function startBridgeServer():
         "./data/gateway.sqlite";
 
     const messageStore = new MessageStore(databasePath);
+    let publicationResolver: PublicationResolver | null = null;
     let persistedChatHandler: PersistedChatHandler | null = null;
+    let channelRegistrationHandler: ChannelRegistrationHandler | null = null;
 
     console.log(
         "[Gateway] SQLite message store initialized."
     );
 
     console.log(
-        "[Gateway] Pending messages:",
-        messageStore.countPending()
+        "[Gateway] Stored chat messages:",
+        messageStore.countStored()
     );
 
     const expectedSecret = Buffer.from(secret, "utf8");
@@ -204,7 +231,7 @@ export async function startBridgeServer():
                 initialized = true;
 
                 ws.send(envelope("bridge.ready", {
-                    gatewayVersion: "0.1.0"
+                    gatewayVersion: APP_VERSION
                 }));
 
                 console.log(
@@ -221,12 +248,69 @@ export async function startBridgeServer():
                 return;
             }
 
+            if (message.type === "channel.register") {
+                if (!channelRegistrationHandler) {
+                    ws.send(envelope("channel.register.result", {
+                        acknowledgedMessageId: message.messageId,
+                        accepted: false,
+                        reason: "REGISTRATION_UNAVAILABLE"
+                    }));
+                    return;
+                }
+
+                try {
+                    const {
+                        channelId,
+                        channelLogin,
+                        displayName,
+                        ownerTwitchId
+                    } = message.payload;
+
+                    channelRegistrationHandler(
+                        channelId,
+                        channelLogin,
+                        displayName,
+                        ownerTwitchId
+                    );
+
+                    ws.send(envelope("channel.register.result", {
+                        acknowledgedMessageId: message.messageId,
+                        accepted: true,
+                        reason: null
+                    }));
+                } catch (error) {
+                    console.error(
+                        "[Gateway] Channel registration failed:",
+                        error instanceof Error
+                            ? error.message
+                            : "Unknown error"
+                    );
+
+                    ws.send(envelope("channel.register.result", {
+                        acknowledgedMessageId: message.messageId,
+                        accepted: false,
+                        reason: "REGISTRATION_FAILED"
+                    }));
+                }
+
+                return;
+            }
+
+
             if (message.type === "twitch.chat.message") {
                 const eventSubMessageId =
                     message.payload.eventSubMessageId;
 
                 try {
+                    const channelId =
+                        message.payload.message.channel.id;
+
+                    const generation =
+                        publicationResolver?.(channelId) ?? null;
+
                     const storeResult = messageStore.store({
+                        channelId,
+                        publicationGeneration: generation,
                         eventSubMessageId,
                         protocolMessageId: message.messageId,
                         payloadJson: JSON.stringify(
@@ -234,12 +318,18 @@ export async function startBridgeServer():
                         )
                     });
 
-                    // Also invoke for duplicates: an earlier delivery
-                    // fan-out may have failed after persistence.
-                    persistedChatHandler?.(
-                        eventSubMessageId,
-                        message.payload.message.channel.id
-                    );
+                    // Recover failed fan-out only while the original
+                    // persisted chat message is still available.
+                    // A retained deduplication ID alone is not enough.
+                    const persisted =
+                        messageStore.getMessage(eventSubMessageId);
+
+                    if (persisted?.channelId) {
+                        persistedChatHandler?.(
+                            eventSubMessageId,
+                            persisted.channelId
+                        );
+                    }
 
                     console.log(
                         "[Gateway] Chat message:",
@@ -413,11 +503,22 @@ export async function startBridgeServer():
         `[Gateway] Internal Bridge WebSocket listening on ws://${HOST}:${port}`
     );
 
+
     return {
         messageStore,
         setPersistedChatHandler(handler) {
             persistedChatHandler = handler;
         },
+
+        setChannelRegistrationHandler(handler) {
+            channelRegistrationHandler = handler;
+        },
+
+        setPublicationResolver(resolver) {
+            publicationResolver = resolver;
+        },
+
         close
     };
+
 }

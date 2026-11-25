@@ -8,6 +8,7 @@ import { TwitchOAuthService } from "../auth/twitch-oauth-service.js";
 import { OAuthHttpServer } from "../auth/oauth-http-server.js";
 
 import type { OAuthRuntimeConfig } from "../config.js";
+import type { TwitchOAuthResult } from "../auth/twitch-oauth-service.js";
 
 export interface OAuthRuntime {
     readonly tokens: TwitchTokenStore;
@@ -16,7 +17,8 @@ export interface OAuthRuntime {
 }
 
 export async function startOAuthRuntime(
-    config: OAuthRuntimeConfig
+    config: OAuthRuntimeConfig,
+    onAccountLinked?: (account: TwitchOAuthResult) => void
 ): Promise<OAuthRuntime | null> {
     if (!config.enabled) {
         console.log("[Bridge] OAuth HTTP runtime disabled.");
@@ -80,7 +82,8 @@ export async function startOAuthRuntime(
         port: config.port,
         callbackPath: config.callbackPath,
         setupKey,
-        setupStreamerId: setupStreamerId ?? "__setup_disabled__"
+        setupStreamerId: setupStreamerId ?? "__setup_disabled__",
+        onAccountLinked
     });
 
     try {

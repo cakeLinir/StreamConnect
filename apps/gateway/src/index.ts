@@ -1,3 +1,14 @@
+import { APP_VERSION } from "./version.js";
+import {
+    readHudResourcePolicy
+} from "./resource-policy.js";
+import {
+    RetentionService,
+    readRetentionPolicy
+} from "./messaging/retention-service.js";
+import { DeviceStore } from "./auth/device-store.js";
+import { startDeviceAuthHttpServer } from "./auth/device-auth-http-server.js";
+
 
 import {
     startBridgeServer,
@@ -25,6 +36,12 @@ import {
 } from "./filters/hud-filter-store.js";
 
 import { startLocalAdminServer } from "./admin/local-admin-server.js";
+import { ChannelRegistryStore } from "./auth/channel-registry-store.js";
+
+import { OwnerOAuthStateStore } from "./auth/owner-oauth-state-store.js";
+import { OwnerSessionStore } from "./auth/owner-session-store.js";
+import { OwnerTwitchClient } from "./auth/owner-twitch-client.js";
+import { startOwnerHttpServer } from "./auth/owner-http-server.js";
 
 interface ApplicationRuntime {
     close(): Promise<void>;
@@ -61,7 +78,88 @@ function hudPort(): number {
     return port;
 }
 
+function ownerHttpConfig(): {
+    port: number;
+    publicOrigin: string;
+    redirectUri: string;
+    clientId: string;
+    clientSecret: string;
+} | null {
+    const names = [
+        "GATEWAY_OWNER_PORT",
+        "GATEWAY_OWNER_PUBLIC_ORIGIN",
+        "GATEWAY_OWNER_REDIRECT_URI",
+        "GATEWAY_OWNER_TWITCH_CLIENT_ID",
+        "GATEWAY_OWNER_TWITCH_CLIENT_SECRET"
+    ] as const;
+
+    const present = names.filter(
+        name => process.env[name] !== undefined
+    );
+
+    if (present.length === 0) {
+        return null;
+    }
+
+    if (
+        present.length !== names.length ||
+        names.some(name => !process.env[name]?.trim())
+    ) {
+        throw new Error("Incomplete GATEWAY_OWNER configuration.");
+    }
+
+    const portRaw = process.env.GATEWAY_OWNER_PORT!;
+
+    if (!/^[0-9]+$/.test(portRaw)) {
+        throw new Error("Invalid GATEWAY_OWNER_PORT.");
+    }
+
+    const port = Number(portRaw);
+
+    if (
+        !Number.isSafeInteger(port) ||
+        port < 1 ||
+        port > 65535
+    ) {
+        throw new Error("Invalid GATEWAY_OWNER_PORT.");
+    }
+
+    const publicOrigin = process.env.GATEWAY_OWNER_PUBLIC_ORIGIN!;
+    const redirectUri = process.env.GATEWAY_OWNER_REDIRECT_URI!;
+
+    const origin = new URL(publicOrigin);
+    const redirect = new URL(redirectUri);
+
+    if (
+        origin.protocol !== "https:" ||
+        origin.username ||
+        origin.password ||
+        origin.search ||
+        origin.hash ||
+        origin.pathname !== "/" ||
+        origin.origin !== publicOrigin ||
+        redirect.origin !== origin.origin ||
+        redirect.pathname !== "/auth/twitch/callback" ||
+        redirect.search ||
+        redirect.hash
+    ) {
+        throw new Error("Invalid GATEWAY_OWNER public URLs.");
+    }
+
+    return {
+        port,
+        publicOrigin,
+        redirectUri,
+        clientId: process.env.GATEWAY_OWNER_TWITCH_CLIENT_ID!,
+        clientSecret: process.env.GATEWAY_OWNER_TWITCH_CLIENT_SECRET!
+    };
+}
+
 async function main(): Promise<void> {
+    let devices: DeviceStore | undefined;
+    let deviceAuth: Awaited<
+        ReturnType<typeof startDeviceAuthHttpServer>
+    > | undefined;
     if (shuttingDown) {
         return;
     }
@@ -71,13 +169,24 @@ async function main(): Promise<void> {
         "./data/gateway.sqlite";
 
     const port = hudPort();
+    const retentionPolicy = readRetentionPolicy();
+    const hudResourcePolicy = readHudResourcePolicy();
+
+    console.log(
+        "[Gateway] HUD resource policy loaded:",
+        JSON.stringify(hudResourcePolicy)
+    );
 
     let bridge: GatewayRuntime | null = null;
     let authorizations: ChannelAuthorizationStore | null = null;
     let deliveries: DeliveryStore | null = null;
+    let retention: RetentionService | null = null;
     let hud: Awaited<ReturnType<typeof startHudServer>> | null = null;
     let filters: HudFilterStore | null = null;
+    let registry: ChannelRegistryStore | null = null;
     let localAdmin: Awaited<ReturnType<typeof startLocalAdminServer>> | null = null;
+    let ownerHttp: Awaited<ReturnType<typeof startOwnerHttpServer>> | null = null;
+    let ownerSessions: OwnerSessionStore | null = null;
 
     try {
         bridge = await startBridgeServer();
@@ -93,13 +202,73 @@ async function main(): Promise<void> {
         const tickets = new HudTicketStore();
 
         filters = new HudFilterStore(databasePath);
+        registry = new ChannelRegistryStore(databasePath);
+
+        const activeChannelRegistry = registry;
+
+        bridge.setPublicationResolver(channelId => {
+            const channel = activeChannelRegistry.get(channelId);
+
+            if (
+                !channel?.isPublic ||
+                !Number.isSafeInteger(
+                    channel.publicationGeneration
+                ) ||
+                channel.publicationGeneration < 1
+            ) {
+                return null;
+            }
+
+            return channel.publicationGeneration;
+        });
+
+        bridge.setChannelRegistrationHandler((
+            channelId,
+            channelLogin,
+            displayName,
+            ownerTwitchId
+        ) => {
+            activeChannelRegistry.register(
+                channelId,
+                channelLogin,
+                displayName,
+                ownerTwitchId
+            );
+        });
+
+
+        const rawDeviceAuthPort =
+            process.env.GATEWAY_DEVICE_AUTH_PORT;
+
+        let deviceAuthPort: number | undefined;
+
+        if (rawDeviceAuthPort !== undefined) {
+            if (!/^\d+$/.test(rawDeviceAuthPort)) {
+                throw new Error("Invalid GATEWAY_DEVICE_AUTH_PORT.");
+            }
+
+            deviceAuthPort = Number(rawDeviceAuthPort);
+
+            if (
+                !Number.isInteger(deviceAuthPort) ||
+                deviceAuthPort < 1 ||
+                deviceAuthPort > 65535
+            ) {
+                throw new Error("Invalid GATEWAY_DEVICE_AUTH_PORT.");
+            }
+
+            devices = new DeviceStore(databasePath);
+        }
 
         hud = await startHudServer({
+            resourcePolicy: hudResourcePolicy,
+            ...(devices ? { deviceStore: devices } : {}),
             ticketStore: tickets,
             authorizationStore: authorizations,
             messageStore: bridge.messageStore,
             deliveryStore: deliveries,
             filterStore: filters,
+            channelRegistry: registry,
             port
         });
 
@@ -145,12 +314,70 @@ async function main(): Promise<void> {
             console.log(`[Gateway] Local admin listening on http://127.0.0.1:${localAdmin.port}`);
         }
 
+        const ownerConfig = ownerHttpConfig();
+
+        if (ownerConfig) {
+            const activeHudForPublication = hud;
+
+            ownerSessions = new OwnerSessionStore(43_200_000, 1000, databasePath);
+
+            ownerHttp = await startOwnerHttpServer({
+                publicOrigin: ownerConfig.publicOrigin,
+                redirectUri: ownerConfig.redirectUri,
+                port: ownerConfig.port,
+                oauth: new OwnerTwitchClient({
+                    clientId: ownerConfig.clientId,
+                    clientSecret: ownerConfig.clientSecret,
+                    redirectUri: ownerConfig.redirectUri
+                }),
+                states: new OwnerOAuthStateStore(),
+                sessions: ownerSessions,
+                registry,
+                onPublicationChanged(channelId) {
+                    activeHudForPublication.refreshChannelPublication(channelId);
+                }
+            });
+
+            console.log(
+                `[Gateway] Owner HTTP listening on http://127.0.0.1:${ownerHttp.port}`
+            );
+        }
+
+        if (devices && deviceAuthPort !== undefined) {
+            deviceAuth = await startDeviceAuthHttpServer({
+                deviceStore: devices,
+                ticketStore: tickets,
+                port: deviceAuthPort
+            });
+
+            console.log(
+                `[Gateway] Device auth listening on http://127.0.0.1:${deviceAuth.port}`
+            );
+        }
+
+        // All required stores and listeners are initialized.
+        // start() performs the initial cleanup before scheduling.
+        retention = new RetentionService(
+            databasePath,
+            retentionPolicy
+        );
+
+        retention.start();
+
+        const activeRetention = retention;
+
+        const activeDevices = devices;
+        const activeDeviceAuth = deviceAuth;
+
         const activeBridge = bridge;
         const activeHud = hud;
         const activeAuthorizations = authorizations;
         const activeDeliveries = deliveries;
         const activeFilters = filters;
+        const activeRegistry = registry;
         const activeLocalAdmin = localAdmin;
+        const activeOwnerHttp = ownerHttp;
+        const activeOwnerSessions = ownerSessions;
 
         let closing: Promise<void> | null = null;
 
@@ -162,6 +389,30 @@ async function main(): Promise<void> {
 
                 closing = (async () => {
                     const errors: unknown[] = [];
+
+                    try {
+                        activeRetention.close();
+                    } catch (error) {
+                        errors.push(error);
+                    }
+
+                    try {
+                        await activeDeviceAuth?.close();
+                    } catch (error) {
+                        errors.push(error);
+                    }
+                    try {
+                        await activeOwnerHttp?.close();
+                    } catch (error) {
+                        errors.push(error);
+                    }
+
+                    try {
+                        activeOwnerSessions?.close();
+                    } catch (error) {
+                        errors.push(error);
+                    }
+
                     try {
                         await activeLocalAdmin?.close();
                     } catch (error) {
@@ -171,6 +422,8 @@ async function main(): Promise<void> {
 
                     try {
                         activeBridge.setPersistedChatHandler(null);
+                        activeBridge.setChannelRegistrationHandler(null);
+                        activeBridge.setPublicationResolver(null);
                         await activeHud.close();
                     } catch (error) {
                         errors.push(error);
@@ -200,6 +453,18 @@ async function main(): Promise<void> {
                         errors.push(error);
                     }
 
+                    try {
+                        activeRegistry.close();
+                    } catch (error) {
+                        errors.push(error);
+                    }
+
+                    try {
+                        activeDevices?.close();
+                    } catch (error) {
+                        errors.push(error);
+                    }
+
                     if (errors.length > 0) {
                         throw new AggregateError(
                             errors,
@@ -214,10 +479,46 @@ async function main(): Promise<void> {
 
         if (!shuttingDown) {
             console.log(
-                "[HKC StreamConnect] Gateway v0.1.0 gestartet."
+                `[HKC StreamConnect] Gateway v${APP_VERSION} gestartet.`
             );
         }
     } catch (error) {
+        try {
+            retention?.close();
+        } catch (cleanupError) {
+            console.error(
+                "[Gateway] Retention cleanup failed:",
+                cleanupError
+            );
+        }
+
+        try {
+            await deviceAuth?.close();
+        } catch (cleanupError) {
+            console.error(
+                "[Gateway] Device auth cleanup failed:",
+                cleanupError
+            );
+        }
+
+        try {
+            await ownerHttp?.close();
+        } catch (cleanupError) {
+            console.error(
+                "[Gateway] Owner HTTP cleanup failed:",
+                cleanupError
+            );
+        }
+
+        try {
+            ownerSessions?.close();
+        } catch (cleanupError) {
+            console.error(
+                "[Gateway] Owner session cleanup failed:",
+                cleanupError
+            );
+        }
+
         try {
             await localAdmin?.close();
         } catch (cleanupError) {
@@ -225,10 +526,21 @@ async function main(): Promise<void> {
         }
         try {
             bridge?.setPersistedChatHandler(null);
+            bridge?.setChannelRegistrationHandler(null);
+            bridge?.setPublicationResolver(null);
             await hud?.close();
         } catch (cleanupError) {
             console.error(
                 "[Gateway] HUD cleanup failed:",
+                cleanupError
+            );
+        }
+
+        try {
+            registry?.close();
+        } catch (cleanupError) {
+            console.error(
+                "[Gateway] Registry cleanup failed:",
                 cleanupError
             );
         }
@@ -265,6 +577,15 @@ async function main(): Promise<void> {
         } catch (cleanupError) {
             console.error(
                 "[Gateway] Authorization store cleanup failed:",
+                cleanupError
+            );
+        }
+
+        try {
+            devices?.close();
+        } catch (cleanupError) {
+            console.error(
+                "[Gateway] Device store cleanup failed:",
                 cleanupError
             );
         }

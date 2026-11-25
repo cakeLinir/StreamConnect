@@ -1,4 +1,5 @@
-﻿
+import { APP_VERSION } from "./version.js";
+
 import {
     loadBridgeConfig
 } from "./config.js";
@@ -22,7 +23,8 @@ import {
 
 import type {
     closeGatewayClient,
-    sendChatMessage
+    sendChatMessage,
+    registerChannel
 } from "./services/gateway-client.js";
 
 let oauthRuntime: OAuthRuntime | null = null;
@@ -32,6 +34,31 @@ let gatewayClose:
 
 let gatewaySend:
     typeof sendChatMessage | null = null;
+
+let gatewayRegister:
+    typeof registerChannel | null = null;
+
+type LinkedAccount = {
+    streamerId: string;
+    twitchUserId: string;
+    twitchLogin: string;
+};
+
+const linkedBeforeGateway: LinkedAccount[] = [];
+
+function registerLinkedAccount(account: LinkedAccount): void {
+    if (shuttingDown) return;
+    if (!gatewayRegister) {
+        linkedBeforeGateway.push(account);
+        return;
+    }
+    gatewayRegister({
+        channelId: account.twitchUserId,
+        channelLogin: account.twitchLogin,
+        displayName: account.twitchLogin,
+        ownerTwitchId: account.twitchUserId
+    });
+}
 
 let eventSubClient: EventSubClient | null = null;
 
@@ -62,7 +89,8 @@ async function main(): Promise<void> {
     }
 
     oauthRuntime = await startOAuthRuntime(
-        config.oauth
+        config.oauth,
+        registerLinkedAccount
     );
 
     if (shuttingDown) {
@@ -75,6 +103,17 @@ async function main(): Promise<void> {
 
     gatewayClose = gateway.closeGatewayClient;
     gatewaySend = gateway.sendChatMessage;
+    gatewayRegister = gateway.registerChannel;
+
+    if (oauthRuntime) {
+        for (const streamerId of oauthRuntime.tokens.listStreamerIds()) {
+            const account = oauthRuntime.tokens.get(streamerId);
+            if (account) registerLinkedAccount(account);
+        }
+    }
+    for (const account of linkedBeforeGateway.splice(0)) {
+        registerLinkedAccount(account);
+    }
 
     if (shuttingDown) {
         return;
@@ -197,7 +236,7 @@ async function main(): Promise<void> {
     }
 
     console.log(
-        "[HKC StreamConnect] Bridge v0.1.0 gestartet."
+        `[HKC StreamConnect] Bridge v${APP_VERSION} gestartet.`
     );
 }
 
@@ -256,6 +295,8 @@ async function shutdownInternal(
     }
 
     gatewaySend = null;
+    gatewayRegister = null;
+    linkedBeforeGateway.length = 0;
 
     try {
         if (oauthRuntime) {

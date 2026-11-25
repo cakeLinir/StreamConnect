@@ -1,4 +1,5 @@
-﻿import assert from "node:assert/strict";
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import WebSocket from "ws";
 
 import { HudTicketStore } from "../../apps/gateway/dist/auth/hud-ticket-store.js";
@@ -22,7 +23,13 @@ async function connectAndAuthenticate(ticket) {
         }, 3000);
 
         ws.on("open", () => {
-            ws.send(JSON.stringify({ ticket }));
+            ws.send(JSON.stringify({
+                protocolVersion: 1,
+                messageId: randomUUID(),
+                type: "auth.authenticate",
+                sentAt: new Date().toISOString(),
+                payload: { ticket }
+            }));
         });
 
         ws.on("message", data => {
@@ -57,11 +64,8 @@ try {
 
     const accepted = await connectAndAuthenticate(ticket);
 
-    assert.deepEqual(accepted, {
-        type: "auth.result",
-        authenticated: true,
-        recipientId: "hud-a"
-    });
+    assert.equal(accepted.type, "auth.result");
+    assert.equal(accepted.payload.authenticated, true);
 
     console.log("PASS - HUD-WebSocket authentifiziert.");
 

@@ -1,4 +1,4 @@
-﻿import assert from "node:assert/strict";
+import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,6 +7,7 @@ import WebSocket from "ws";
 
 import { HudTicketStore } from "../../apps/gateway/dist/auth/hud-ticket-store.js";
 import { ChannelAuthorizationStore } from "../../apps/gateway/dist/auth/channel-authorization-store.js";
+import { ChannelRegistryStore } from "../../apps/gateway/dist/auth/channel-registry-store.js";
 import { startHudServer } from "../../apps/gateway/dist/connections/hud-server.js";
 import { GatewayToClientSchema } from "../../packages/shared/dist/index.js";
 
@@ -98,9 +99,16 @@ try {
     store.grant("hud-a", "channel-b");
     store.grant("hud-b", "channel-b");
 
+    var registry = new ChannelRegistryStore(join(directory, "registry.sqlite"));
+    registry.register("channel-a", "channel-a", "channel-a", "channel-a");
+    registry.setPublic("channel-a", "channel-a", true);
+    registry.register("channel-b", "channel-b", "channel-b", "channel-b");
+    registry.setPublic("channel-b", "channel-b", true);
+
     server = await startHudServer({
         ticketStore: tickets,
-        authorizationStore: store
+        authorizationStore: store,
+        channelRegistry: registry,
     });
 
     const a = await connect("hud-a");
@@ -189,6 +197,7 @@ try {
     process.exitCode = 1;
 } finally {
     if (server) await server.close();
+    registry.close();
     store.close();
     rmSync(directory, { recursive: true, force: true });
 }

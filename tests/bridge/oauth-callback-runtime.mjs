@@ -318,7 +318,9 @@ try {
         service,
         host: "127.0.0.1",
         port: 0,
-        callbackPath: "/auth/twitch/callback"
+        callbackPath: "/auth/twitch/callback",
+        setupKey: "local-test-setup-key",
+        setupStreamerId: "123456789"
     });
 
     const port = await server.listen();

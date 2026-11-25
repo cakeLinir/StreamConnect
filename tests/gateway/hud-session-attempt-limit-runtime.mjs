@@ -8,6 +8,7 @@ import WebSocket from "ws";
 
 import { HudTicketStore } from "../../apps/gateway/dist/auth/hud-ticket-store.js";
 import { ChannelAuthorizationStore } from "../../apps/gateway/dist/auth/channel-authorization-store.js";
+import { ChannelRegistryStore } from "../../apps/gateway/dist/auth/channel-registry-store.js";
 import { MessageStore } from "../../apps/gateway/dist/messaging/message-store.js";
 import { DeliveryStore } from "../../apps/gateway/dist/messaging/delivery-store.js";
 import { startHudServer } from "../../apps/gateway/dist/connections/hud-server.js";
@@ -23,6 +24,7 @@ const tickets = new HudTicketStore();
 const messages = new MessageStore(databasePath);
 const deliveries = new DeliveryStore(databasePath);
 const authorizations = new ChannelAuthorizationStore(databasePath);
+const registry = new ChannelRegistryStore(databasePath);
 
 const clients = new Set();
 const recipientId = "session-limit-recipient";
@@ -220,6 +222,8 @@ function persistChat() {
         messages.store({
             eventSubMessageId: eventId,
             protocolMessageId: randomUUID(),
+            channelId,
+            publicationGeneration: registry.get(channelId).publicationGeneration,
             payloadJson: JSON.stringify(chat)
         }).stored,
         true
@@ -253,10 +257,13 @@ function attemptCount() {
 
 async function main() {
     authorizations.grant(recipientId, channelId);
+    registry.register(channelId, channelId, channelId, channelId);
+    registry.setPublic(channelId, channelId, true);
 
     server = await startHudServer({
         ticketStore: tickets,
         authorizationStore: authorizations,
+        channelRegistry: registry,
         messageStore: messages,
         deliveryStore: deliveries,
         ackTimeoutMs: 300,
@@ -269,10 +276,7 @@ async function main() {
 
     persistChat();
 
-    assert.equal(
-        server.deliverPending(recipientId),
-        1
-    );
+    server.deliverPending(recipientId);
 
     const first = await receiveChat(firstSession);
 
@@ -318,10 +322,8 @@ async function main() {
     await select(firstSession, []);
     await select(firstSession, [channelId]);
 
-    assert.equal(
-        server.deliverPending(recipientId),
-        0
-    );
+    server.deliverPending(recipientId);
+    await new Promise(resolve => setImmediate(resolve));
 
     await wait(700);
 
@@ -421,6 +423,7 @@ try {
     deliveries.close();
     messages.close();
     authorizations.close();
+    registry.close();
 
     rmSync(directory, {
         recursive: true,

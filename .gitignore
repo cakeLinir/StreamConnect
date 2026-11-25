@@ -40,3 +40,28 @@ tests/gateway/.runtime/
 hud-ticket-response.json
 **/hud-ticket.txt
 **/*ticket-response*.json
+
+# HKC StreamConnect - local release artifacts
+.release/
+
+# Local development tools
+.tools/
+
+# Temporary channel-registration backups
+.hkc-channel-registration-backup-*/
+
+# Timestamped source backups
+*.backup-*
+
+# Sensitive runtime artifacts
+*.enc
+*.pem
+*.key
+*.pfx
+
+# Local secrets and credentials
+secrets/
+credentials/
+*.dpapi.json
+bridge.env
+gateway.env

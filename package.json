@@ -1,24 +1,31 @@
 {
-  "name": "hkc-streamconnect",
-  "version": "0.1.0",
-  "private": true,
-  "description": "HKC StreamConnect - Twitch integration for 7 Days to Die",
-  "workspaces": [
-    "apps/bridge",
-    "apps/gateway",
-    "packages/shared"
-  ],
-  "scripts": {
-    "build": "npm run build --workspaces --if-present",
-    "typecheck": "npm run typecheck --workspaces --if-present",
-    "clean": "npm run clean --workspaces --if-present"
-  },
-  "engines": {
-    "node": ">=24 <25",
-    "npm": ">=11"
-  },
-  "devDependencies": {
-    "@types/node": "^24.19.2",
-    "typescript": "^7.0.2"
-  }
+    "name":  "hkc-streamconnect",
+    "version":  "0.1.0-beta.1",
+    "private":  true,
+    "description":  "HKC StreamConnect - Twitch integration for 7 Days to Die",
+    "workspaces":  [
+                       "apps/bridge",
+                       "apps/gateway",
+                       "packages/shared"
+                   ],
+    "scripts":  {
+                    "build":  "npm run build --workspaces --if-present",
+                    "typecheck":  "npm run typecheck --workspaces --if-present",
+                    "clean":  "npm run clean --workspaces --if-present",
+                    "test":  "node scripts/run-tests.mjs",
+                    "test:shared":  "node scripts/run-tests.mjs --suite shared",
+                    "test:gateway":  "node scripts/run-tests.mjs --suite gateway",
+                    "test:bridge":  "node scripts/run-tests.mjs --suite bridge",
+                    "test:local":  "node scripts/run-tests.mjs --suite local",
+                    "test:list":  "node scripts/run-tests.mjs --list",
+                    "test:release":  "npm run build --workspace @hkc/streamconnect-shared \u0026\u0026 npm run build --workspace @hkc/streamconnect-bridge \u0026\u0026 npm run build --workspace @hkc/streamconnect-gateway \u0026\u0026 npm run typecheck \u0026\u0026 npm test"
+                },
+    "engines":  {
+                    "node":  "\u003e=24 \u003c25",
+                    "npm":  "\u003e=11"
+                },
+    "devDependencies":  {
+                            "@types/node":  "^24.19.2",
+                            "typescript":  "^7.0.2"
+                        }
 }

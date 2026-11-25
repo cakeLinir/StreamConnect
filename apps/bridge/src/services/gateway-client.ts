@@ -1,4 +1,5 @@
-﻿
+import { APP_VERSION } from "../version.js";
+
 import { randomUUID } from "node:crypto";
 import WebSocket from "ws";
 
@@ -73,6 +74,23 @@ interface PendingDelivery {
     sentOn: WebSocket | null;
 }
 
+export interface ChannelRegistration {
+    channelId: string;
+    channelLogin: string;
+    displayName: string;
+    ownerTwitchId: string;
+}
+
+interface RegistrationState {
+    channel: ChannelRegistration;
+    messageId: string | null;
+    sentOn: WebSocket | null;
+    status: "queued" | "inflight" | "accepted" | "rejected";
+}
+
+const registrations = new Map<string, RegistrationState>();
+const registrationMessages = new Map<string, string>();
+
 let socket: WebSocket | null = null;
 let ready = false;
 let stopping = false;
@@ -126,6 +144,57 @@ function finishDelivery(
     } else {
         delivery.resolve();
     }
+}
+
+function flushRegistrations(): void {
+    const ws = socket;
+    if (stopping || !ready || !ws || ws.readyState !== WebSocket.OPEN) {
+        return;
+    }
+
+    for (const registration of registrations.values()) {
+        if (registration.sentOn === ws) continue;
+
+        const messageId = randomUUID();
+        const envelope = BridgeToGatewaySchema.parse({
+            protocolVersion: 1,
+            messageId,
+            type: "channel.register",
+            sentAt: new Date().toISOString(),
+            payload: registration.channel
+        });
+
+        registration.messageId = messageId;
+        registration.sentOn = ws;
+        registration.status = "inflight";
+        registrationMessages.set(messageId, registration.channel.channelId);
+
+        ws.send(JSON.stringify(envelope), error => {
+            if (!error) return;
+            if (registration.messageId === messageId) {
+                registration.messageId = null;
+                registration.sentOn = null;
+                registration.status = "queued";
+            }
+            registrationMessages.delete(messageId);
+            console.error("[Bridge] Channel registration send failed:", error.message);
+            if (socket === ws && !stopping) ws.terminate();
+        });
+    }
+}
+
+export function registerChannel(channel: ChannelRegistration): void {
+    if (stopping) throw new Error("Gateway client is shutting down.");
+    const previous = registrations.get(channel.channelId);
+    if (previous?.messageId) registrationMessages.delete(previous.messageId);
+
+    registrations.set(channel.channelId, {
+        channel: { ...channel },
+        messageId: null,
+        sentOn: null,
+        status: "queued"
+    });
+    flushRegistrations();
 }
 
 function flushPending(): void {
@@ -293,7 +362,7 @@ function connect(): void {
             type: "bridge.hello",
             sentAt: new Date().toISOString(),
             payload: {
-                bridgeVersion: "0.1.0",
+                bridgeVersion: APP_VERSION,
                 nodeVersion: process.version
             }
         }));
@@ -366,6 +435,7 @@ function connect(): void {
                 "[Bridge] Gateway handshake completed."
             );
 
+            flushRegistrations();
             flushPending();
             return;
         }
@@ -376,6 +446,27 @@ function connect(): void {
                 1008,
                 "Handshake required"
             );
+            return;
+        }
+
+        if (message.type === "channel.register.result") {
+            const acknowledgedId = message.payload.acknowledgedMessageId;
+            const channelId = registrationMessages.get(acknowledgedId);
+            if (!channelId) return;
+            registrationMessages.delete(acknowledgedId);
+
+            const registration = registrations.get(channelId);
+            if (!registration || registration.messageId !== acknowledgedId ||
+                registration.sentOn !== ws) return;
+
+            registration.messageId = null;
+            registration.status = message.payload.accepted ? "accepted" : "rejected";
+            if (message.payload.accepted) {
+                console.log("[Bridge] Channel registered:", channelId);
+            } else {
+                console.error("[Bridge] Channel registration rejected:",
+                    channelId, message.payload.reason ?? "Unknown reason");
+            }
             return;
         }
 
@@ -445,6 +536,17 @@ function connect(): void {
         for (const delivery of pending.values()) {
             if (delivery.sentOn === ws) {
                 delivery.sentOn = null;
+            }
+        }
+
+        for (const registration of registrations.values()) {
+            if (registration.sentOn === ws) {
+                if (registration.messageId) {
+                    registrationMessages.delete(registration.messageId);
+                }
+                registration.messageId = null;
+                registration.sentOn = null;
+                registration.status = "queued";
             }
         }
 
@@ -543,6 +645,8 @@ export function closeGatewayClient():
 
     clearReconnectTimer();
     clearHandshakeTimer();
+    registrations.clear();
+    registrationMessages.clear();
 
     for (const delivery of pending.values()) {
         finishDelivery(

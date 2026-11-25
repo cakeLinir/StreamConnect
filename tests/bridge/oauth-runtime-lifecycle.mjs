@@ -21,6 +21,14 @@ const directory = await mkdtemp(
 
 let passed = 0;
 
+const bootstrapEnvName =
+    "STREAMCONNECT_BOOTSTRAP_STREAMER_ID";
+
+const previousBootstrapId =
+    process.env[bootstrapEnvName];
+
+const testBootstrapId = "999999999999";
+
 async function test(name, callback) {
     await callback();
     passed++;
@@ -98,6 +106,44 @@ async function assertPortClosed(port) {
 }
 
 try {
+    delete process.env[bootstrapEnvName];
+
+    await test(
+        "Initial OAuth setup requires an explicit bootstrap streamer",
+        async () => {
+            const runtimeConfig = config();
+
+            await assert.rejects(
+                startOAuthRuntime(runtimeConfig),
+                /STREAMCONNECT_BOOTSTRAP_STREAMER_ID is required/
+            );
+
+            // A rejected startup must release the token store.
+            await assert.rejects(
+                startOAuthRuntime(runtimeConfig),
+                /STREAMCONNECT_BOOTSTRAP_STREAMER_ID is required/
+            );
+        }
+    );
+
+    await test(
+        "Whitespace-only bootstrap streamer is rejected",
+        async () => {
+            process.env[bootstrapEnvName] = "   ";
+
+            try {
+                await assert.rejects(
+                    startOAuthRuntime(config()),
+                    /STREAMCONNECT_BOOTSTRAP_STREAMER_ID is required/
+                );
+            } finally {
+                delete process.env[bootstrapEnvName];
+            }
+        }
+    );
+
+    process.env[bootstrapEnvName] = testBootstrapId;
+
     await test(
         "Disabled OAuth runtime does not start",
         async () => {
@@ -260,10 +306,18 @@ try {
         }
     );
 
+    assert.equal(passed, 9);
+
     console.log(
-        `\nHKC OAuth lifecycle tests: ${passed}/7 PASS`
+        `\nHKC OAuth lifecycle tests: ${passed}/9 PASS`
     );
 } finally {
+    if (previousBootstrapId === undefined) {
+        delete process.env[bootstrapEnvName];
+    } else {
+        process.env[bootstrapEnvName] = previousBootstrapId;
+    }
+
     await rm(directory, {
         recursive: true,
         force: true

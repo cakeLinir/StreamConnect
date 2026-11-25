@@ -138,6 +138,19 @@ const BridgeHello = Envelope.safeExtend({
     })
 });
 
+const ChannelRegister = Envelope.safeExtend({
+    type: z.literal("channel.register"),
+    payload: z.strictObject({
+        channelId: NonEmptyString.max(128),
+        channelLogin: NonEmptyString.max(128),
+        displayName: z.string().max(256),
+        ownerTwitchId: NonEmptyString.max(128)
+    }).refine(
+        value => value.channelId === value.ownerTwitchId,
+        { message: "Channel owner mismatch", path: ["ownerTwitchId"] }
+    )
+});
+
 const TwitchChatMessage = Envelope.safeExtend({
     type: z.literal("twitch.chat.message"),
     payload: z.strictObject({
@@ -170,6 +183,7 @@ const TwitchSubscriptionStatus = Envelope.safeExtend({
 
 export const BridgeToGatewaySchema = z.discriminatedUnion("type", [
     BridgeHello,
+    ChannelRegister,
     TwitchChatMessage,
     TwitchSubscriptionStatus
 ]);
@@ -178,6 +192,15 @@ const BridgeReady = Envelope.safeExtend({
     type: z.literal("bridge.ready"),
     payload: z.strictObject({
         gatewayVersion: NonEmptyString
+    })
+});
+
+const ChannelRegisterResult = Envelope.safeExtend({
+    type: z.literal("channel.register.result"),
+    payload: z.strictObject({
+        acknowledgedMessageId: z.uuid(),
+        accepted: z.boolean(),
+        reason: z.string().nullable()
     })
 });
 
@@ -193,6 +216,7 @@ const BridgeAck = Envelope.safeExtend({
 
 export const GatewayToBridgeSchema = z.discriminatedUnion("type", [
     BridgeReady,
+    ChannelRegisterResult,
     BridgeAck
 ]);
 
@@ -239,7 +263,13 @@ const ClientPing = Envelope.safeExtend({
     })
 });
 
+const ClientChannelListGet = Envelope.safeExtend({
+    type: z.literal("channel.list.get"),
+    payload: z.strictObject({})
+});
+
 export const ClientToGatewaySchema = z.discriminatedUnion("type", [
+    ClientChannelListGet,
     ClientAuthenticate,
     ClientHello,
     ClientChannelSelection,
@@ -302,7 +332,21 @@ const GatewayError = Envelope.safeExtend({
     })
 });
 
+const GatewayChannelListUpdated = Envelope.safeExtend({
+    type: z.literal("channel.list.updated"),
+    payload: z.strictObject({
+        channels: z.array(
+            z.strictObject({
+                channelId: NonEmptyString,
+                channelLogin: NonEmptyString,
+                displayName: z.string()
+            })
+        )
+    })
+});
+
 export const GatewayToClientSchema = z.discriminatedUnion("type", [
+    GatewayChannelListUpdated,
     GatewayAuthResult,
     GatewayConnectionReady,
     GatewayChannelSelection,

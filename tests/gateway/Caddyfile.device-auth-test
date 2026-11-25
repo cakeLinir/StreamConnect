@@ -1,0 +1,26 @@
+{
+	admin off
+	persist_config off
+    storage file_system {
+        root ./caddy-storage
+    }
+	auto_https disable_redirects
+}
+
+http://127.0.0.1:18443 {
+	bind 127.0.0.1
+
+	@device {
+		path /api/v1/devices/register /api/v1/hud/ticket
+	}
+
+	handle @device {
+		reverse_proxy 127.0.0.1:13006 {
+			header_up X-HKC-Client-IP {remote_host}
+		}
+	}
+
+	handle {
+		respond "Not Found" 404
+	}
+}

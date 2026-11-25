@@ -81,7 +81,11 @@ function startProcess(entry, environment) {
         {
             cwd: ROOT,
             env: {
-                ...process.env,
+                ...Object.fromEntries(
+                    Object.entries(process.env).filter(([key]) =>
+                        !/^(GATEWAY_|BRIDGE_|TWITCH_|STREAMCONNECT_|NODE_ENV$|NODE_OPTIONS$)/i.test(key)
+                    )
+                ),
                 NODE_ENV: "test",
                 BRIDGE_GATEWAY_SECRET: SECRET,
                 ...environment
@@ -372,11 +376,13 @@ function readStoredMessage(eventId) {
     }
 }
 
-function startGateway(port) {
+function startGateway(port, hudPort, deviceAuthPort) {
     return startProcess(
         "apps/gateway/dist/index.js",
         {
             GATEWAY_BRIDGE_PORT: String(port),
+            GATEWAY_HUD_PORT: String(hudPort),
+            GATEWAY_DEVICE_AUTH_PORT: String(deviceAuthPort),
             GATEWAY_DATABASE_PATH: databasePath,
             GATEWAY_TEST_SHUTDOWN_STDIN: "true"
         }
@@ -413,9 +419,15 @@ async function waitForGateway(gatewayProcess) {
 }
 
 try {
-    const port = await freePort();
+    const ports = new Set();
 
-    gateway = startGateway(port);
+    while (ports.size < 3) {
+        ports.add(await freePort());
+    }
+
+    const [port, hudPort, deviceAuthPort] = [...ports];
+
+    gateway = startGateway(port, hudPort, deviceAuthPort);
     await waitForGateway(gateway);
 
     bridge = startBridge(port);
@@ -481,7 +493,7 @@ try {
 
             await waitFor(
                 () => bridge.output().includes(
-                    "Gateway reconnect scheduled"
+                    "Gateway reconnect in "
                 ),
                 "Bridge reconnect scheduling"
             );
@@ -496,7 +508,7 @@ try {
     await test(
         "Bridge reconnects after real Gateway restart",
         async () => {
-            gateway = startGateway(port);
+            gateway = startGateway(port, hudPort, deviceAuthPort);
 
             await waitForGateway(gateway);
 
@@ -546,7 +558,7 @@ try {
 
             assert.match(
                 gateway.output(),
-                /Pending messages:\s*1/
+                /Stored chat messages:\s*1/
             );
         }
     );
@@ -564,7 +576,7 @@ try {
             await waitFor(
                 () => countMatches(
                     bridge.output(),
-                    /Gateway reconnect scheduled/g
+                    /Gateway reconnect in /g
                 ) >= 2,
                 "reconnect after unexpected termination"
             );
@@ -574,7 +586,7 @@ try {
                 false
             );
 
-            gateway = startGateway(port);
+            gateway = startGateway(port, hudPort, deviceAuthPort);
 
             await waitForGateway(gateway);
 

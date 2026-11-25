@@ -16,7 +16,14 @@ namespace HKC.StreamConnect.Client
         private StreamConnectConfig _config;
 
         private readonly object _queueLock = new object();
-        private readonly Queue<string> _pendingChat = new Queue<string>();
+        private sealed class PendingChat
+        {
+            public string ChannelId;
+            public string Text;
+        }
+
+        private readonly Queue<PendingChat> _pendingChat =
+            new Queue<PendingChat>();
         private readonly Queue<string> _pendingLogs = new Queue<string>();
 
         private ClientWebSocket _socket;
@@ -25,15 +32,177 @@ namespace HKC.StreamConnect.Client
 
         private volatile bool _connecting;
         private volatile bool _destroyed;
+        private volatile bool _authorizationRejected;
+        private volatile string _connectionStatus = "Offline";
 
-        private string TicketPath
+        private int _retryAttempt;
+        private float _nextReconnectAt;
+        private bool _retryScheduled;
+
+        private volatile bool _retryRequested;
+        private volatile bool _sessionReady;
+
+        private readonly SemaphoreSlim _sendLock =
+            new SemaphoreSlim(1, 1);
+
+        public string ConnectionStatus
+        {
+            get { return _connectionStatus; }
+        }
+
+        public bool IsReady
+        {
+            get { return _sessionReady; }
+        }
+
+        public bool IsAuthorizationRejected
+        {
+            get { return _authorizationRejected; }
+        }
+
+        public void RequestReconnect()
+        {
+            if (_destroyed || _authorizationRejected)
+                return;
+
+            _retryAttempt = 0;
+            _retryScheduled = false;
+
+            if (_connecting)
+            {
+                if (_cancellation != null)
+                    _cancellation.Cancel();
+
+                return;
+            }
+
+            StartConnection();
+        }
+
+        private string _credentialDirectory;
+
+        private readonly StreamConnectChannelState _channels =
+            new StreamConnectChannelState();
+
+        private int _refreshRequested;
+        private float _nextChannelRefreshAt;
+        private volatile string _settingsStatus = "";
+
+        public string SettingsStatus
+        {
+            get { return _settingsStatus; }
+        }
+
+        public StreamConnectChannelInfo[] GetAvailableChannels()
+        {
+            return _channels.GetAvailable();
+        }
+
+        public string[] GetAvailableChannelIds()
+        {
+            var result = new List<string>();
+
+            foreach (var channel in _channels.GetAvailable())
+                result.Add(channel.ChannelId);
+
+            return result.ToArray();
+        }
+
+        public bool IsChannelDesired(string id)
+        {
+            return _channels.IsDesired(id);
+        }
+
+        public bool IsChannelConfirmed(string id)
+        {
+            return _channels.IsConfirmed(id);
+        }
+
+        public void RequestChannelRefresh()
+        {
+            Interlocked.Exchange(ref _refreshRequested, 1);
+        }
+
+        public void SetChannelDesired(string id, bool enabled)
+        {
+            if (_config == null || !_sessionReady)
+                return;
+
+            string[] previous = _channels.GetDesired();
+            string[] previousConfig = _config.SelectedChannelIds;
+
+            if (!_channels.SetDesired(id, enabled))
+            {
+                _settingsStatus =
+                    "Auswahl nicht moeglich oder Limit erreicht.";
+                return;
+            }
+
+            try
+            {
+                _config.SelectedChannelIds =
+                    _channels.GetDesired();
+
+                _config.Save();
+
+                _settingsStatus = "Auswahl gespeichert.";
+
+                RequestChannelRefresh();
+            }
+            catch (Exception ex)
+            {
+                _channels.Initialize(previous);
+                _config.SelectedChannelIds = previousConfig;
+
+                _settingsStatus =
+                    "Speichern fehlgeschlagen.";
+
+                QueueLog(
+                    "Channel settings save failed: " +
+                    ex.GetType().Name
+                );
+            }
+        }
+
+        public bool HudVisible
         {
             get
             {
-                return Path.Combine(
-                    Application.persistentDataPath,
-                    "HKC_StreamConnect",
-                    "hud-ticket.txt"
+                return _config != null &&
+                    _config.HudVisible;
+            }
+        }
+
+        public void SetHudVisible(bool visible)
+        {
+            if (_config == null)
+                return;
+
+            bool previous = _config.HudVisible;
+
+            try
+            {
+                _config.HudVisible = visible;
+                _config.Save();
+
+                if (_hud != null)
+                    _hud.ApplyConfiguration(_config);
+
+                _settingsStatus = "HUD-Einstellung gespeichert.";
+            }
+            catch (Exception ex)
+            {
+                _config.HudVisible = previous;
+
+                if (_hud != null)
+                    _hud.ApplyConfiguration(_config);
+
+                _settingsStatus =
+                    "Speichern fehlgeschlagen.";
+
+                QueueLog(
+                    "HUD settings save failed: " +
+                    ex.GetType().Name
                 );
             }
         }
@@ -46,8 +215,20 @@ namespace HKC.StreamConnect.Client
             {
                 _config = StreamConnectConfig.Load();
 
+                _channels.Initialize(
+                    _config.GetPreferredChannels()
+                );
+
                 if (_hud != null)
                     _hud.ApplyConfiguration(_config);
+
+                _credentialDirectory = Path.Combine(
+                    Application.persistentDataPath,
+                    "HKC_StreamConnect",
+                    "credentials"
+                );
+
+                StartConnection();
             }
             catch (Exception ex)
             {
@@ -59,8 +240,61 @@ namespace HKC.StreamConnect.Client
 
         private void Update()
         {
-            if (Input.GetKeyDown(KeyCode.F9) && !_connecting)
+            if (_retryRequested)
+            {
+                _retryRequested = false;
+
+                if (!_destroyed && !_authorizationRejected)
+                {
+                    if (_retryAttempt < 6)
+                        _retryAttempt++;
+
+                    float seconds = Mathf.Min(
+                        60f,
+                        Mathf.Pow(2f, _retryAttempt)
+                    );
+
+                    seconds = Mathf.Min(
+                        60f,
+                        seconds + UnityEngine.Random.Range(0f, 0.75f)
+                    );
+
+                    _nextReconnectAt =
+                        Time.realtimeSinceStartup + seconds;
+
+                    _retryScheduled = true;
+
+                    QueueLog(
+                        "Reconnect scheduled in " +
+                        seconds.ToString("F1") + " seconds."
+                    );
+                }
+            }
+
+            if (_retryScheduled &&
+                !_connecting &&
+                !_authorizationRejected &&
+                !_destroyed &&
+                Time.realtimeSinceStartup >= _nextReconnectAt)
+            {
+                _retryScheduled = false;
                 StartConnection();
+            }
+
+            if (_sessionReady)
+            {
+                _retryAttempt = 0;
+
+                if (Time.realtimeSinceStartup >=
+                    _nextChannelRefreshAt)
+                {
+                    _nextChannelRefreshAt =
+                        Time.realtimeSinceStartup + 15f;
+
+                    RequestChannelRefresh();
+                }
+            }
+
 
             lock (_queueLock)
             {
@@ -69,10 +303,14 @@ namespace HKC.StreamConnect.Client
 
                 while (_pendingChat.Count > 0)
                 {
-                    string text = _pendingChat.Dequeue();
+                    PendingChat chat = _pendingChat.Dequeue();
 
-                    if (_hud != null)
-                        _hud.AddChatMessage(text);
+                    if (_hud != null &&
+                        _sessionReady &&
+                        _channels.CanDisplayChat(chat.ChannelId))
+                    {
+                        _hud.AddChatMessage(chat.Text);
+                    }
                 }
             }
         }
@@ -85,47 +323,89 @@ namespace HKC.StreamConnect.Client
 
         private void StartConnection()
         {
-            if (_destroyed || _config == null)
+            if (_destroyed ||
+                _config == null ||
+                _connecting ||
+                _authorizationRejected)
                 return;
 
-            if (_socket != null && _socket.State == WebSocketState.Open)
-            {
-                Debug.Log("[HKC StreamConnect] Connection already open.");
+            if (_socket != null &&
+                _socket.State == WebSocketState.Open)
                 return;
-            }
 
-            string ticket;
+            _connecting = true;
+            _sessionReady = false;
+            _connectionStatus = "Authentifizierung";
 
+            if (_cancellation != null)
+                _cancellation.Dispose();
+
+            _cancellation = new CancellationTokenSource();
+
+            CancellationToken token = _cancellation.Token;
+
+            _ = Task.Run(
+                () => AuthenticateAndConnectAsync(token)
+            );
+        }
+
+        private async Task AuthenticateAndConnectAsync(
+            CancellationToken cancellationToken)
+        {
             try
             {
-                if (!File.Exists(TicketPath))
-                {
-                    Debug.LogWarning(
-                        "[HKC StreamConnect] Ticket file not found: " + TicketPath
-                    );
-                    return;
-                }
+                var auth = new StreamConnectDeviceAuth(
+                    _config.DeviceAuthBaseUrl,
+                    _config.GatewayUrl,
+                    _credentialDirectory
+                );
 
-                ticket = File.ReadAllText(TicketPath).Trim();
+                string ticket = await auth.RequestTicketAsync(
+                    QueueLog,
+                    cancellationToken
+                ).ConfigureAwait(false);
 
-                if (string.IsNullOrEmpty(ticket))
-                {
-                    Debug.LogWarning("[HKC StreamConnect] Ticket file is empty.");
-                    return;
-                }
+                await ConnectAsync(
+                    ticket,
+                    cancellationToken
+                ).ConfigureAwait(false);
+            }
+            catch (StreamConnectDeviceRejectedException)
+            {
+                _authorizationRejected = true;
+                _connectionStatus = "Geraet abgelehnt";
 
-                File.Delete(TicketPath);
+                QueueLog(
+                    "Device authorization rejected. " +
+                    "Automatic reconnect disabled."
+                );
+            }
+            catch (OperationCanceledException)
+            {
+                QueueLog("Automatic authentication cancelled.");
             }
             catch (Exception ex)
             {
-                Debug.LogError("[HKC StreamConnect] Ticket read failed: " + ex);
-                return;
+                // Never log response bodies, credentials or tickets.
+                QueueLog(
+                    "Automatic authentication failed: " +
+                    ex.GetType().Name
+                );
+
+
             }
+            finally
+            {
+                _sessionReady = false;
 
-            _connecting = true;
-            _cancellation = new CancellationTokenSource();
+                _connecting = false;
 
-            _ = ConnectAsync(ticket, _cancellation.Token);
+                if (!_destroyed && !_authorizationRejected)
+                {
+                    _connectionStatus = "Warte auf Reconnect";
+                    _retryRequested = true;
+                }
+            }
         }
 
         private async Task ConnectAsync(
@@ -134,11 +414,15 @@ namespace HKC.StreamConnect.Client
         {
             ClientWebSocket socket = null;
 
+            CancellationTokenSource sessionCancellation = null;
+            Task refreshTask = null;
+
             try
             {
                 socket = new ClientWebSocket();
                 _socket = socket;
 
+                _connectionStatus = "Verbindungsaufbau";
                 QueueLog("Connecting to gateway...");
 
                 await socket.ConnectAsync(
@@ -157,7 +441,10 @@ namespace HKC.StreamConnect.Client
 
                 bool authenticated = false;
                 bool ready = false;
-                bool channelSelected = false;
+                sessionCancellation =
+                    CancellationTokenSource.CreateLinkedTokenSource(
+                        cancellationToken
+                    );
 
                 while (!cancellationToken.IsCancellationRequested &&
                        socket.State == WebSocketState.Open)
@@ -196,6 +483,7 @@ namespace HKC.StreamConnect.Client
                         }
 
                         authenticated = true;
+                        _connectionStatus = "Authentifiziert";
                         QueueLog("Gateway authenticated.");
 
                         await SendAsync(
@@ -218,17 +506,51 @@ namespace HKC.StreamConnect.Client
                             );
 
                         ready = true;
+                        _sessionReady = true;
+                        _connectionStatus = "Verbunden";
                         QueueLog("Gateway connection.ready received.");
 
                         await SendAsync(
                             socket,
-                            "channel.selection.set",
-                            new { channelIds = new[] { _config.ChannelId } },
+                            "channel.list.get",
+                            new { },
                             cancellationToken
                         ).ConfigureAwait(false);
 
-                        QueueLog("Channel selection requested.");
+                        QueueLog("Available channel list requested.");
+
+                        refreshTask = RefreshChannelsAsync(
+                            socket,
+                            sessionCancellation
+                        );
                     }
+                    else if (type == "channel.list.updated")
+                    {
+                        if (!ready)
+                            throw new InvalidOperationException(
+                                "Channel list received before ready."
+                            );
+
+                        _channels.UpdateAvailable(
+                            payload["channels"] as JArray
+                        );
+
+                        QueueLog(
+                            "Available Twitch channels: " +
+                            _channels.GetAvailable().Length
+                        );
+
+                        string[] requested =
+                            _channels.GetRequestedSelection();
+
+                        await SendAsync(
+                            socket,
+                            "channel.selection.set",
+                            new { channelIds = requested },
+                            cancellationToken
+                        ).ConfigureAwait(false);
+                    }
+
                     else if (type == "channel.selection.updated")
                     {
                         if (!ready)
@@ -236,76 +558,114 @@ namespace HKC.StreamConnect.Client
                                 "Channel selection before ready."
                             );
 
-                        JArray ids = payload["channelIds"] as JArray;
+                        JArray ids =
+                            payload["channelIds"] as JArray;
 
-                        if (ids == null ||
-                            ids.Count != 1 ||
-                            ids[0].Value<string>() != _config.ChannelId)
-                        {
-                            throw new InvalidOperationException(
-                                "Gateway returned unexpected channel selection."
-                            );
-                        }
+                        _channels.UpdateConfirmed(ids);
 
-                        channelSelected = true;
-                        QueueLog("Channel selection confirmed: " + _config.ChannelId);
+                        QueueLog(
+                            "Channel selection confirmed. Count: " +
+                            ids.Count
+                        );
                     }
+
                     else if (type == "chat.message")
                     {
-                        if (!channelSelected)
+                        if (!ready)
                             throw new InvalidOperationException(
-                                "Chat received before channel selection."
+                                "Chat received before ready."
                             );
 
-                        string deliveryId = message.Value<string>("messageId");
-                        JObject author = payload["author"] as JObject;
-                        JObject channel = payload["channel"] as JObject;
+                        string deliveryId =
+                            message.Value<string>("messageId");
+
+                        JObject author =
+                            payload["author"] as JObject;
+
+                        JObject channel =
+                            payload["channel"] as JObject;
 
                         if (string.IsNullOrWhiteSpace(deliveryId) ||
                             author == null ||
-                            channel == null ||
-                            channel.Value<string>("id") != _config.ChannelId)
+                            channel == null)
                         {
                             throw new InvalidOperationException(
                                 "Invalid chat message."
                             );
                         }
 
-                        string name = author.Value<string>("displayName");
-                        string text = payload.Value<string>("text");
+                        string channelId =
+                            channel.Value<string>("id");
 
-                        if (string.IsNullOrWhiteSpace(name) || text == null)
-                            throw new InvalidOperationException(
-                                "Chat author or text missing."
-                            );
+                        string channelLogin =
+                            channel.Value<string>("login");
 
-                        string display = name + ": " + text;
+                        string channelName =
+                            channel.Value<string>("displayName");
 
-                        lock (_queueLock)
+                        string name =
+                            author.Value<string>("displayName");
+
+                        string text =
+                            payload.Value<string>("text");
+
+                        if (string.IsNullOrWhiteSpace(channelId) ||
+                            string.IsNullOrWhiteSpace(name) ||
+                            text == null)
                         {
-                            if (_pendingChat.Count >= 100)
-                                throw new InvalidOperationException(
-                                    "HUD chat queue is full."
-                                );
-
-                            _pendingChat.Enqueue(display);
+                            throw new InvalidOperationException(
+                                "Invalid chat metadata."
+                            );
                         }
 
-                        await SendAsync(
-                            socket,
-                            "chat.ack",
-                            new { messageId = deliveryId },
-                            cancellationToken
-                        ).ConfigureAwait(false);
+                        if (_channels.CanDisplayChat(channelId))
+                        {
+                            if (string.IsNullOrWhiteSpace(channelName))
+                                channelName = channelLogin;
 
-                        QueueLog("Chat received and ACK sent.");
+                            if (string.IsNullOrWhiteSpace(channelName))
+                                channelName = channelId;
+
+                            string display =
+                                "[" + channelName + "] " +
+                                name + ": " + text;
+
+                            lock (_queueLock)
+                            {
+                                if (_pendingChat.Count >= 100)
+                                    throw new InvalidOperationException(
+                                        "HUD chat queue is full."
+                                    );
+
+                                _pendingChat.Enqueue(
+                                    new PendingChat
+                                    {
+                                        ChannelId = channelId,
+                                        Text = display
+                                    }
+                                );
+                            }
+
+                            await SendAsync(
+                                socket,
+                                "chat.ack",
+                                new { messageId = deliveryId },
+                                cancellationToken
+                            ).ConfigureAwait(false);
+
+                            QueueLog("Chat received and ACK sent.");
+                        }
+                        else
+                        {
+                            QueueLog(
+                                "Chat suppressed by channel selection."
+                            );
+                        }
                     }
+
                     else if (type == "error")
                     {
-                        QueueLog(
-                            "Gateway error: " +
-                            payload.ToString(Formatting.None)
-                        );
+                        QueueLog("Gateway reported a protocol error.");
                     }
                 }
             }
@@ -315,21 +675,98 @@ namespace HKC.StreamConnect.Client
             }
             catch (Exception ex)
             {
-                QueueLog("Connection failed: " + ex);
+                QueueLog("Connection failed: " + ex.GetType().Name);
             }
             finally
             {
+                _sessionReady = false;
+
+                if (sessionCancellation != null)
+                    sessionCancellation.Cancel();
+
+                if (socket != null)
+                    socket.Abort();
+
+                if (refreshTask != null)
+                {
+                    try
+                    {
+                        await refreshTask.ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                    }
+                    catch (Exception ex)
+                    {
+                        QueueLog(
+                            "Refresh worker stopped: " +
+                            ex.GetType().Name
+                        );
+                    }
+                }
+
                 if (socket != null)
                     socket.Dispose();
+
+                if (sessionCancellation != null)
+                    sessionCancellation.Dispose();
 
                 if (ReferenceEquals(_socket, socket))
                     _socket = null;
 
-                _connecting = false;
+                _channels.ResetSession();
+
+                lock (_queueLock)
+                    _pendingChat.Clear();
+
+                Interlocked.Exchange(ref _refreshRequested, 0);
             }
         }
 
-        private static async Task SendAsync(
+        private async Task RefreshChannelsAsync(
+            ClientWebSocket socket,
+            CancellationTokenSource sessionCancellation)
+        {
+            CancellationToken token =
+                sessionCancellation.Token;
+
+            try
+            {
+                while (!token.IsCancellationRequested &&
+                       socket.State == WebSocketState.Open)
+                {
+                    await Task.Delay(
+                        250,
+                        token
+                    ).ConfigureAwait(false);
+
+                    if (Interlocked.Exchange(
+                        ref _refreshRequested, 0) == 0)
+                        continue;
+
+                    await SendAsync(
+                        socket,
+                        "channel.list.get",
+                        new { },
+                        token
+                    ).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                QueueLog(
+                    "Channel refresh failed: " +
+                    ex.GetType().Name
+                );
+
+                socket.Abort();
+            }
+        }
+
+        private async Task SendAsync(
             ClientWebSocket socket,
             string type,
             object payload,
@@ -348,12 +785,23 @@ namespace HKC.StreamConnect.Client
                 JsonConvert.SerializeObject(envelope)
             );
 
-            await socket.SendAsync(
-                new ArraySegment<byte>(bytes),
-                WebSocketMessageType.Text,
-                true,
+            await _sendLock.WaitAsync(
                 cancellationToken
             ).ConfigureAwait(false);
+
+            try
+            {
+                await socket.SendAsync(
+                    new ArraySegment<byte>(bytes),
+                    WebSocketMessageType.Text,
+                    true,
+                    cancellationToken
+                ).ConfigureAwait(false);
+            }
+            finally
+            {
+                _sendLock.Release();
+            }
         }
 
         private static async Task<string> ReceiveAsync(
@@ -398,6 +846,8 @@ namespace HKC.StreamConnect.Client
         private void OnDestroy()
         {
             _destroyed = true;
+            _sessionReady = false;
+            _connectionStatus = "Offline";
 
             if (_cancellation != null)
                 _cancellation.Cancel();

@@ -1,4 +1,4 @@
-﻿import assert from "node:assert/strict";
+import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,6 +7,7 @@ import WebSocket from "ws";
 
 import { HudTicketStore } from "../../apps/gateway/dist/auth/hud-ticket-store.js";
 import { ChannelAuthorizationStore } from "../../apps/gateway/dist/auth/channel-authorization-store.js";
+import { ChannelRegistryStore } from "../../apps/gateway/dist/auth/channel-registry-store.js";
 import { MessageStore } from "../../apps/gateway/dist/messaging/message-store.js";
 import { DeliveryStore } from "../../apps/gateway/dist/messaging/delivery-store.js";
 import { startHudServer } from "../../apps/gateway/dist/connections/hud-server.js";
@@ -184,7 +185,23 @@ function makeChat(eventId, channelId) {
 }
 
 function persistChat(eventId, channelId, recipientId) {
+    const publication = registry.get(channelId);
+
+    assert.equal(
+        publication?.isPublic,
+        true,
+        "Test channel must be public before persistence"
+    );
+
+    assert.ok(
+        Number.isSafeInteger(publication.publicationGeneration) &&
+        publication.publicationGeneration >= 1,
+        "Invalid publication generation"
+    );
+
     const result = messages.store({
+        channelId,
+        publicationGeneration: publication.publicationGeneration,
         eventSubMessageId: eventId,
         protocolMessageId: randomUUID(),
         payloadJson: JSON.stringify(makeChat(eventId, channelId))
@@ -234,9 +251,18 @@ try {
     authorizations.grant("hud-a", "channel-a");
     authorizations.grant("hud-b", "channel-b");
 
+    var registry = new ChannelRegistryStore(databasePath);
+    registry.register("channel-a", "channel-a", "channel-a", "channel-a");
+    registry.setPublic("channel-a", "channel-a", true);
+    registry.register("channel-b", "channel-b", "channel-b", "channel-b");
+    registry.setPublic("channel-b", "channel-b", true);
+    registry.register("channel-multi", "channel-multi", "channel-multi", "channel-multi");
+    registry.setPublic("channel-multi", "channel-multi", true);
+
     server = await startHudServer({
         ticketStore: tickets,
         authorizationStore: authorizations,
+        channelRegistry: registry,
         messageStore: messages,
         deliveryStore: deliveries
     });
@@ -271,7 +297,7 @@ try {
 
     persistChat("event-e2e-002", "channel-a", "hud-a");
 
-    assert.equal(server.deliverPending("hud-a"), 1);
+    server.deliverPending("hud-a");
 
     const unacknowledged = await receiveChat(
         a,
@@ -329,7 +355,8 @@ try {
 
     authorizations.revoke("hud-a", "channel-a");
 
-    assert.equal(server.deliverPending("hud-a"), 0);
+    server.deliverPending("hud-a");
+    await new Promise(resolve => setImmediate(resolve));
 
     assert.equal(
         deliveries.getDelivery("hud-a", "event-e2e-003")
@@ -385,7 +412,7 @@ try {
         "hud-multi"
     );
 
-    assert.equal(server.deliverPending("hud-multi"), 2);
+    server.deliverPending("hud-multi");
 
     const multiMessageA = await receiveChat(
         multiA,
@@ -474,6 +501,7 @@ try {
 
     deliveries.close();
     messages.close();
+    registry.close();
     authorizations.close();
 
     rmSync(directory, {

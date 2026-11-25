@@ -124,6 +124,7 @@ namespace HKC.StreamConnect.Client
 
             GUIStyle messageStyle = new GUIStyle(GUI.skin.label);
             messageStyle.wordWrap = true;
+            messageStyle.richText = false;
             messageStyle.alignment = TextAnchor.UpperLeft;
 
             TimedChatMessage[] timedMessages = _messages.ToArray();

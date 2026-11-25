@@ -359,7 +359,7 @@ try {
 
                 await waitFor(
                     () => bridge.output().includes(
-                        "Gateway reconnect scheduled"
+                        "Gateway reconnect in "
                     ),
                     "reconnect scheduling"
                 );

@@ -1,20 +1,19 @@
-﻿import assert from "node:assert/strict";
+import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { mkdirSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import {
     DeliveryStore
 } from "../../apps/gateway/dist/messaging/delivery-store.js";
 
-const directory = "./tests/gateway/.runtime";
-const databasePath = `${directory}/delivery-test.sqlite`;
+const directory = mkdtempSync(
+    join(tmpdir(), "hkc-delivery-store-")
+);
 
-mkdirSync(directory, { recursive: true });
-
-for (const suffix of ["", "-wal", "-shm"]) {
-    rmSync(databasePath + suffix, { force: true });
-}
+const databasePath = join(directory, "delivery-test.sqlite");
 
 const eventSubMessageId = randomUUID();
 
@@ -96,5 +95,12 @@ try {
     console.error("FAIL -", error);
     process.exitCode = 1;
 } finally {
-    store.close();
+    try {
+        store.close();
+    } finally {
+        rmSync(directory, {
+            recursive: true,
+            force: true
+        });
+    }
 }

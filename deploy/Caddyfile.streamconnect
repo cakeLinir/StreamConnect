@@ -1,0 +1,27 @@
+streamconnect.hundekuchenlive.de {
+	@owner {
+		path /auth/* /api/owner/*
+	}
+
+	handle @owner {
+		reverse_proxy 127.0.0.1:3007
+	}
+
+	@device {
+		path /api/v1/devices/register /api/v1/hud/ticket
+	}
+
+	handle @device {
+		reverse_proxy 127.0.0.1:3006 {
+			header_up X-HKC-Client-IP {remote_host}
+		}
+	}
+
+	handle /hud {
+		reverse_proxy 127.0.0.1:3004
+	}
+
+	handle {
+		respond "Not Found" 404
+	}
+}
