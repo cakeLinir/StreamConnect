@@ -24,7 +24,8 @@ abgeschlossen. Sie umfasst das reale Nachrichtenempfangen aus Twitch im
 Hauptmenü und in einer Spielwelt, die Verteilung an einen zweiten Twitch-Nutzer
 sowie Neustart-Persistenz.
 
-Diese Abnahme ersetzt keine Produktivabnahme auf VPS und Domain.
+Die produktive Abnahme ist separat dokumentiert; die lokale Abnahme ist davon
+unabhängig und belegt die reale lokale Twitch-/Spielintegration.
 
 ## Monitoring
 
