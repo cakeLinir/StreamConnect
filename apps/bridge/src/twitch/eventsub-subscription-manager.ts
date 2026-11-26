@@ -14,6 +14,9 @@ import {
 const SUBSCRIPTION_URL =
     "https://api.twitch.tv/helix/eventsub/subscriptions";
 
+const TOKEN_REVOKE_URL =
+    "https://id.twitch.tv/oauth2/revoke";
+
 const REQUIRED_SCOPE = "user:read:chat";
 const TOKEN_REFRESH_MARGIN_MS = 60_000;
 const REQUEST_TIMEOUT_MS = 10_000;
@@ -69,6 +72,13 @@ export class EventSubSubscriptionManager {
     private readonly registrations =
         new Map<string, SubscriptionRegistration>();
 
+    private readonly invalidatedTwitchUserIds =
+        new Set<string>();
+
+    private readonly disconnectOperations =
+        new Map<string, Promise<void>>();
+
+    private currentSessionId: string | null = null;
     private closed = false;
 
     private closePromise: Promise<void> | null = null;
@@ -441,6 +451,9 @@ export class EventSubSubscriptionManager {
             streamerId,
             registration
         );
+        this.invalidatedTwitchUserIds.delete(
+            record.twitchUserId
+        );
 
         return {
             ...registration
@@ -596,6 +609,251 @@ export class EventSubSubscriptionManager {
         };
     }
 
+    async onAccountLinked(streamerId: string): Promise<void> {
+        this.requireOpen();
+
+        const sessionId = this.currentSessionId;
+        if (!sessionId) return;
+
+        await this.registerStreamer(streamerId, sessionId);
+    }
+
+    async handleRevocation(
+        subscriptionId: string,
+        status: string
+    ): Promise<string | null> {
+        this.requireOpen();
+
+        const registration = [...this.registrations.values()].find(
+            item => item.subscriptionId === subscriptionId
+        );
+        if (!registration) return null;
+
+        this.registrations.delete(registration.streamerId);
+
+        if (status === "authorization_revoked") {
+            this.invalidatedTwitchUserIds.add(
+                registration.twitchUserId
+            );
+            try {
+                await this.options.tokens.delete(registration.streamerId);
+            } catch (error) {
+                this.report(registration.streamerId, error);
+            }
+            return registration.twitchUserId;
+        }
+
+        return null;
+    }
+
+    getChatStatus(
+        twitchUserId: string,
+        eventSubConnected: boolean
+    ): {
+        authorized: boolean;
+        eventSubConnected: boolean;
+    } {
+        this.requireOpen();
+
+        const streamerId =
+            this.options.tokens.listStreamerIds().find(id =>
+                this.options.tokens.get(id)?.twitchUserId ===
+                twitchUserId
+            );
+        const record = streamerId
+            ? this.options.tokens.get(streamerId)
+            : null;
+        const authorized = Boolean(
+            record &&
+            !this.invalidatedTwitchUserIds.has(twitchUserId) &&
+            record.scopes.includes(REQUIRED_SCOPE) &&
+            Date.parse(record.expiresAt) > Date.now()
+        );
+        const registration = streamerId
+            ? this.registrations.get(streamerId)
+            : undefined;
+
+        return {
+            authorized,
+            eventSubConnected: Boolean(
+                authorized &&
+                eventSubConnected &&
+                registration &&
+                registration.sessionId === this.currentSessionId
+            )
+        };
+    }
+
+    getAuthorizedTwitchUserIds(): string[] {
+        this.requireOpen();
+
+        const now = Date.now();
+        return this.options.tokens.listStreamerIds()
+            .map(streamerId => this.options.tokens.get(streamerId))
+            .filter((record): record is TwitchTokenRecord =>
+                record !== null &&
+                /^[0-9]+$/.test(record.twitchUserId) &&
+                !this.invalidatedTwitchUserIds.has(
+                    record.twitchUserId
+                ) &&
+                record.scopes.includes(REQUIRED_SCOPE) &&
+                Date.parse(record.expiresAt) > now
+            )
+            .map(record => record.twitchUserId);
+    }
+
+    isSubscriptionActive(subscriptionId: string): boolean {
+        const registration = [...this.registrations.values()].find(
+            item => item.subscriptionId === subscriptionId
+        );
+
+        if (
+            !registration ||
+            registration.sessionId !== this.currentSessionId
+        ) {
+            return false;
+        }
+
+        const record = this.options.tokens.get(
+            registration.streamerId
+        );
+
+        return Boolean(
+            record &&
+            !this.invalidatedTwitchUserIds.has(
+                registration.twitchUserId
+            ) &&
+            record.twitchUserId === registration.twitchUserId &&
+            record.scopes.includes(REQUIRED_SCOPE) &&
+            Date.parse(record.expiresAt) > Date.now()
+        );
+    }
+
+    async disconnectChatAuthorization(
+        twitchUserId: string
+    ): Promise<void> {
+        this.requireOpen();
+
+        if (!/^[0-9]+$/.test(twitchUserId)) {
+            throw new Error("Invalid Twitch user ID.");
+        }
+
+        const pending = this.disconnectOperations.get(twitchUserId);
+        if (pending) return pending;
+
+        const operation = this.performDisconnect(twitchUserId);
+        this.disconnectOperations.set(twitchUserId, operation);
+
+        try {
+            await operation;
+        } finally {
+            if (this.disconnectOperations.get(twitchUserId) === operation) {
+                this.disconnectOperations.delete(twitchUserId);
+            }
+        }
+    }
+
+    private async performDisconnect(
+        twitchUserId: string
+    ): Promise<void> {
+        const streamerId =
+            this.options.tokens.listStreamerIds().find(id =>
+                this.options.tokens.get(id)?.twitchUserId ===
+                twitchUserId
+            );
+
+        if (!streamerId) {
+            for (const [id, registration] of this.registrations) {
+                if (registration.twitchUserId === twitchUserId) {
+                    this.registrations.delete(id);
+                }
+            }
+            this.invalidatedTwitchUserIds.add(twitchUserId);
+            return;
+        }
+
+        const record = this.options.tokens.get(streamerId);
+        if (!record) return;
+
+        const registration = this.registrations.get(streamerId);
+        const errors: unknown[] = [];
+        this.invalidatedTwitchUserIds.add(twitchUserId);
+
+        if (registration) {
+            try {
+                await this.deleteSubscription(
+                    registration.subscriptionId,
+                    record
+                );
+            } catch (error) {
+                errors.push(error);
+            }
+        }
+
+        try {
+            await this.options.oauth.revokeToken(record.accessToken);
+        } catch (error) {
+            errors.push(error);
+        }
+
+        this.registrations.delete(streamerId);
+
+        try {
+            await this.options.tokens.delete(streamerId);
+        } catch (error) {
+            errors.push(error);
+        }
+
+        if (errors.length > 0) {
+            throw new AggregateError(
+                errors,
+                "Twitch chat authorization cleanup was incomplete."
+            );
+        }
+    }
+
+    private async deleteSubscription(
+        subscriptionId: string,
+        record: TwitchTokenRecord
+    ): Promise<void> {
+        const url = new URL(SUBSCRIPTION_URL);
+        url.searchParams.set("id", subscriptionId);
+
+        let current = record;
+
+        const perform = (accessToken: string) =>
+            this.request(url, {
+                method: "DELETE",
+                headers: {
+                    Authorization: `Bearer ${accessToken}`,
+                    "Client-Id": this.options.clientId
+                },
+                redirect: "error",
+                signal: AbortSignal.any([
+                    this.controller.signal,
+                    AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+                ])
+            });
+
+        let response = await perform(current.accessToken);
+
+        if (response.status === 401) {
+            current = await this.refreshToken(
+                record.streamerId,
+                record
+            );
+            response = await perform(current.accessToken);
+        }
+
+        this.requireOpen();
+
+        if (response.status !== 204 && response.status !== 404) {
+            throw new Error(
+                `Twitch subscription deletion failed: HTTP ${response.status}`
+            );
+        }
+    }
+
     async onSessionWelcome(
         sessionId: string,
         handover: boolean
@@ -607,6 +865,8 @@ export class EventSubSubscriptionManager {
                 "Session ID is required."
             );
         }
+
+        this.currentSessionId = sessionId;
 
         if (handover) {
             for (
@@ -628,6 +888,7 @@ export class EventSubSubscriptionManager {
         }
 
         this.registrations.clear();
+        this.invalidatedTwitchUserIds.clear();
 
         const result =
             await this.registerAll(
@@ -664,6 +925,7 @@ export class EventSubSubscriptionManager {
         }
 
         this.closed = true;
+        this.currentSessionId = null;
 
         this.controller.abort();
 

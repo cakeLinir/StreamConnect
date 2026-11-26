@@ -1,6 +1,4 @@
 
-import { randomBytes } from "node:crypto";
-
 import { OAuthStateStore } from "../auth/oauth-state-store.js";
 import { TwitchTokenStore } from "../auth/token-store.js";
 import { TwitchOAuthClient } from "../auth/twitch-oauth-client.js";
@@ -13,6 +11,7 @@ import type { TwitchOAuthResult } from "../auth/twitch-oauth-service.js";
 export interface OAuthRuntime {
     readonly tokens: TwitchTokenStore;
     readonly oauth: TwitchOAuthClient;
+    createChatAuthorization(twitchUserId: string): string;
     close(): Promise<void>;
 }
 
@@ -59,30 +58,12 @@ export async function startOAuthRuntime(
         requiredScopes: config.scopes
     });
 
-    const setupStreamerId =
-        process.env.STREAMCONNECT_BOOTSTRAP_STREAMER_ID?.trim();
-
-    // Keine Bootstrap-Freigabe ohne explizite Streamer-ID.
-    // Bereits gespeicherte Konten benötigen keine neue Freigabe.
-    const needsBootstrap =
-        tokens.listStreamerIds().length === 0;
-
-    if (needsBootstrap && !setupStreamerId) {
-        await tokens.close();
-        throw new Error(
-            "STREAMCONNECT_BOOTSTRAP_STREAMER_ID is required for initial OAuth setup."
-        );
-    }
-
-    const setupKey = randomBytes(32).toString("hex");
-
     const server = new OAuthHttpServer({
         service,
         host: config.host,
         port: config.port,
         callbackPath: config.callbackPath,
-        setupKey,
-        setupStreamerId: setupStreamerId ?? "__setup_disabled__",
+        successRedirectUri: config.successRedirectUri,
         onAccountLinked
     });
 
@@ -93,23 +74,16 @@ export async function startOAuthRuntime(
             `[Bridge] OAuth callback listening on ${config.host}:${port}.`
         );
 
-        if (needsBootstrap) {
-            console.log(
-                "[Bridge] Initial Twitch OAuth setup URL:"
-            );
-            console.log(
-                `http://127.0.0.1:${port}/auth/twitch/start?key=${setupKey}`
-            );
-            console.log(
-                "[Bridge] Keep this URL private; it can be used once."
-            );
-        }
-
         let closing: Promise<void> | null = null;
 
         return {
             tokens,
             oauth,
+            createChatAuthorization(twitchUserId) {
+                return service.createAuthorizationForTwitchUser(
+                    twitchUserId
+                );
+            },
 
             close(): Promise<void> {
                 if (closing) return closing;

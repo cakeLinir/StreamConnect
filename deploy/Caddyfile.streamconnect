@@ -1,4 +1,12 @@
 streamconnect.hundekuchenlive.de {
+	@bridge_oauth {
+		path /bridge/auth/*
+	}
+
+	handle @bridge_oauth {
+		reverse_proxy 127.0.0.1:3003
+	}
+
 	@owner {
 		path /auth/* /api/owner/*
 	}
@@ -19,6 +27,14 @@ streamconnect.hundekuchenlive.de {
 
 	handle /hud {
 		reverse_proxy 127.0.0.1:3004
+	}
+
+	@portal {
+		path / /dashboard /assets/*
+	}
+
+	handle @portal {
+		reverse_proxy 127.0.0.1:3007
 	}
 
 	handle {

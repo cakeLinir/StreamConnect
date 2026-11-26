@@ -260,7 +260,7 @@ async function start() {
     console.log("BRIDGE_CONNECTED_PORT:", port);
 
     const hello = envelope("bridge.hello", {
-        bridgeVersion: "0.1.0-beta.1",
+        bridgeVersion: "0.1.0-beta.2",
         nodeVersion: process.version
     });
 
@@ -288,7 +288,7 @@ async function start() {
 
     assert.equal(
         ready.payload.gatewayVersion,
-        "0.1.0-beta.1"
+        "0.1.0-beta.2"
     );
 
     console.log(

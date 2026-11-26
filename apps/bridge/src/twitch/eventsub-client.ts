@@ -37,6 +37,8 @@ export interface EventSubClientOptions {
         message: EventSubRevocation
     ): Promise<void> | void;
 
+    onConnectionStateChange?(connected: boolean): void;
+
     onError?(error: Error): void;
 }
 
@@ -75,6 +77,7 @@ export class EventSubClient {
     private stopped = true;
 
     private attempts = 0;
+    private connected = false;
 
     constructor(options: EventSubClientOptions) {
         this.options = options;
@@ -138,6 +141,21 @@ export class EventSubClient {
             this.initialUrl,
             false
         );
+    }
+
+    isConnected(): boolean {
+        return this.connected;
+    }
+
+    private setConnected(connected: boolean): void {
+        if (this.connected === connected) return;
+        this.connected = connected;
+
+        try {
+            this.options.onConnectionStateChange?.(connected);
+        } catch (error) {
+            this.report(error);
+        }
     }
 
     private report(error: unknown): void {
@@ -313,6 +331,7 @@ export class EventSubClient {
                 this.active === connection
             ) {
                 this.active = null;
+                this.setConnected(false);
 
                 this.cancelHandover();
 
@@ -400,6 +419,7 @@ export class EventSubClient {
                 this.resetKeepalive(
                     connection
                 );
+                this.setConnected(true);
 
                 if (previous) {
                     this.clearTimers(previous);
@@ -417,6 +437,7 @@ export class EventSubClient {
                 this.resetKeepalive(
                     connection
                 );
+                this.setConnected(true);
             }
 
             return;
@@ -599,6 +620,7 @@ export class EventSubClient {
         }
 
         this.stopped = true;
+        this.setConnected(false);
 
         if (this.retryTimer) {
             clearTimeout(

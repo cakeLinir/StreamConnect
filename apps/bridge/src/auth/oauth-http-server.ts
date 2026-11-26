@@ -15,14 +15,12 @@ export interface OAuthHttpServerOptions {
     host: string;
     port: number;
     callbackPath: string;
-    setupKey: string;
-    setupStreamerId: string;
+    successRedirectUri?: string;
     onAccountLinked?: (account: TwitchOAuthResult) => void;
 }
 
 export class OAuthHttpServer {
     private readonly options: OAuthHttpServerOptions;
-    private setupUsed = false;
 
     private readonly server = createServer(
         (request, response) => {
@@ -38,6 +36,26 @@ export class OAuthHttpServer {
             throw new Error("Invalid OAuth callback path.");
         }
 
+        if (options.successRedirectUri) {
+            const redirect = new URL(options.successRedirectUri);
+            if (
+                (redirect.protocol !== "https:" &&
+                    !(
+                        redirect.protocol === "http:" &&
+                        ["localhost", "127.0.0.1"].includes(
+                            redirect.hostname
+                        )
+                    )) ||
+                redirect.username ||
+                redirect.password ||
+                redirect.pathname !== "/dashboard" ||
+                redirect.search ||
+                redirect.hash
+            ) {
+                throw new Error("Invalid OAuth success redirect.");
+            }
+        }
+
         if (
             !Number.isInteger(options.port) ||
             options.port < 0 ||
@@ -48,13 +66,6 @@ export class OAuthHttpServer {
 
         if (!["127.0.0.1", "::1"].includes(options.host)) {
             throw new Error("OAuth HTTP host must be loopback.");
-        }
-
-        if (
-            !options.setupKey ||
-            !options.setupStreamerId.trim()
-        ) {
-            throw new Error("Incomplete OAuth setup configuration.");
         }
 
         this.options = options;
@@ -90,35 +101,6 @@ export class OAuthHttpServer {
             if (request.method !== "GET") {
                 response.setHeader("Allow", "GET");
                 this.send(response, 405, "Method not allowed.");
-                return;
-            }
-
-            if (url.pathname === "/auth/twitch/start") {
-                const key = url.searchParams.get("key");
-
-                if (
-                    this.setupUsed ||
-                    key !== this.options.setupKey
-                ) {
-                    this.send(response, 403, "Setup unavailable.");
-                    return;
-                }
-
-                // Vor dem Erzeugen der URL sperren:
-                // nur ein OAuth-Vorgang pro Runtime-Start.
-                this.setupUsed = true;
-
-                const authorizationUrl =
-                    this.options.service.createAuthorization(
-                        this.options.setupStreamerId
-                    );
-
-                response.writeHead(302, {
-                    "Location": authorizationUrl,
-                    "Cache-Control": "no-store",
-                    "Referrer-Policy": "no-referrer"
-                });
-                response.end();
                 return;
             }
 
@@ -172,11 +154,20 @@ export class OAuthHttpServer {
                 );
             }
 
-            this.send(
-                response,
-                200,
-                "Twitch account connected successfully."
-            );
+            if (this.options.successRedirectUri) {
+                response.writeHead(303, {
+                    Location: this.options.successRedirectUri,
+                    "Cache-Control": "no-store",
+                    "Referrer-Policy": "no-referrer"
+                });
+                response.end();
+            } else {
+                this.send(
+                    response,
+                    200,
+                    "Twitch account connected successfully."
+                );
+            }
         } catch (error) {
             console.error(
                 "[Bridge] OAuth request failed:",

@@ -69,29 +69,30 @@ export class TwitchOAuthService {
         this.now = options.now ?? Date.now;
     }
 
-    /**
-     * Nur mit einer bereits authentifizierten
-     * und autorisierten Streamer-ID aufrufen.
-     */
-    createAuthorization(
-        authenticatedStreamerId: string
+    createAuthorizationForTwitchUser(
+        twitchUserId: string
     ): string {
         if (
-            typeof authenticatedStreamerId !== "string" ||
-            !authenticatedStreamerId.trim()
+            typeof twitchUserId !== "string" ||
+            !/^[0-9]+$/.test(twitchUserId)
         ) {
-            throw new Error(
-                "Authenticated streamer ID is required."
-            );
+            throw new Error("Verified Twitch user ID is required.");
         }
 
+        const existingStreamerId =
+            this.options.tokens.listStreamerIds().find(
+                streamerId =>
+                    this.options.tokens.get(streamerId)
+                        ?.twitchUserId === twitchUserId
+            );
+        const streamerId = existingStreamerId ?? twitchUserId;
         const state = this.options.states.create(
-            authenticatedStreamerId,
-            this.options.redirectUri
+            streamerId,
+            this.options.redirectUri,
+            twitchUserId
         );
 
-        return this.options.oauth
-            .createAuthorizationUrl(state);
+        return this.options.oauth.createAuthorizationUrl(state);
     }
 
     /**
@@ -170,6 +171,12 @@ export class TwitchOAuthService {
             await this.options.oauth.validateToken(
                 issued.accessToken
             );
+
+        if (identity.userId !== pending.expectedTwitchUserId) {
+            throw new Error(
+                "Authenticated Twitch account does not match the verified owner."
+            );
+        }
 
         const required =
             new Set(this.options.requiredScopes);

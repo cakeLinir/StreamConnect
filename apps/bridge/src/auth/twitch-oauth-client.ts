@@ -8,6 +8,9 @@ const TWITCH_TOKEN_URL =
 const TWITCH_VALIDATE_URL =
     "https://id.twitch.tv/oauth2/validate";
 
+const TWITCH_REVOKE_URL =
+    "https://id.twitch.tv/oauth2/revoke";
+
 export interface TwitchOAuthConfig {
     clientId: string;
     clientSecret: string;
@@ -354,5 +357,34 @@ export class TwitchOAuthClient {
                 body.expires_in
             )
         };
+    }
+
+    async revokeToken(accessToken: string): Promise<void> {
+        if (!accessToken.trim()) {
+            throw new Error("Access token is required.");
+        }
+
+        const response = await this.request(
+            TWITCH_REVOKE_URL,
+            {
+                method: "POST",
+                headers: {
+                    "Content-Type":
+                        "application/x-www-form-urlencoded"
+                },
+                body: new URLSearchParams({
+                    client_id: this.config.clientId,
+                    token: accessToken
+                }).toString(),
+                redirect: "error",
+                signal: AbortSignal.timeout(10000)
+            }
+        );
+
+        if (!response.ok) {
+            throw new Error(
+                `Twitch token revocation failed: HTTP ${response.status}`
+            );
+        }
     }
 }

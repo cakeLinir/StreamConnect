@@ -72,7 +72,8 @@ try {
 
         const state = store.create(
             "streamer-a",
-            "http://localhost:3000/callback"
+            "http://localhost:3000/callback",
+            "1001"
         );
 
         const result = store.consume(state);
@@ -96,7 +97,8 @@ try {
 
         const state = store.create(
             "streamer-a",
-            "http://localhost/callback"
+            "http://localhost/callback",
+            "1001"
         );
 
         now = 1100;
@@ -109,10 +111,22 @@ try {
             maxPending: 1
         });
 
-        store.create("a", "http://localhost");
+        store.create("a", "http://localhost", "1001");
 
         assert.throws(() => {
             store.create("b", "http://localhost");
+        });
+    });
+
+    await test("OAuth state requires a Twitch identity binding", () => {
+        const store = new OAuthStateStore();
+
+        assert.throws(() => {
+            store.create(
+                "streamer-a",
+                "http://localhost/callback",
+                "not-a-twitch-id"
+            );
         });
     });
 

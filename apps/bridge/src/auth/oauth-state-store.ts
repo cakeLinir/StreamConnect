@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 
 export interface OAuthStateRecord {
     streamerId: string;
+    expectedTwitchUserId: string;
     redirectUri: string;
     createdAt: number;
     expiresAt: number;
@@ -57,7 +58,8 @@ export class OAuthStateStore {
 
     create(
         streamerId: string,
-        redirectUri: string
+        redirectUri: string,
+        expectedTwitchUserId: string
     ): string {
         if (!streamerId.trim()) {
             throw new Error(
@@ -69,6 +71,9 @@ export class OAuthStateStore {
             throw new Error(
                 "redirectUri is required."
             );
+        }
+        if (!/^[0-9]+$/.test(expectedTwitchUserId)) {
+            throw new Error("Invalid expected Twitch user ID.");
         }
 
         this.cleanup();
@@ -88,6 +93,7 @@ export class OAuthStateStore {
 
         this.states.set(state, {
             streamerId,
+            expectedTwitchUserId,
             redirectUri,
             createdAt,
             expiresAt: createdAt + this.ttlMs

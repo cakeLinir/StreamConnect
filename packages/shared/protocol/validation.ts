@@ -151,6 +151,60 @@ const ChannelRegister = Envelope.safeExtend({
     )
 });
 
+const ChatAuthorizationResult = Envelope.safeExtend({
+    type: z.literal("chat.authorization.result"),
+    payload: z.strictObject({
+        acknowledgedMessageId: z.uuid(),
+        accepted: z.boolean(),
+        authorizationUrl: z.string().url().nullable(),
+        reason: z.string().nullable()
+    }).refine(
+        value => value.accepted === (value.authorizationUrl !== null),
+        { message: "Authorization URL must match accepted status." }
+    )
+});
+
+const ChatConnectionStatusResult = Envelope.safeExtend({
+    type: z.literal("chat.connection.status.result"),
+    payload: z.strictObject({
+        acknowledgedMessageId: z.uuid(),
+        accepted: z.boolean(),
+        authorized: z.boolean().nullable(),
+        eventSubConnected: z.boolean().nullable(),
+        reason: z.string().nullable()
+    }).refine(
+        value => value.accepted ||
+            (value.authorized === null &&
+                value.eventSubConnected === null),
+        { message: "Failed status response must not contain status." }
+    )
+});
+
+const ChatAuthorizationDisconnectResult = Envelope.safeExtend({
+    type: z.literal("chat.authorization.disconnect.result"),
+    payload: z.strictObject({
+        acknowledgedMessageId: z.uuid(),
+        accepted: z.boolean(),
+        reason: z.string().nullable()
+    })
+});
+
+const ChatAuthorizationRevoked = Envelope.safeExtend({
+    type: z.literal("chat.authorization.revoked"),
+    payload: z.strictObject({
+        twitchUserId: z.string().regex(/^[0-9]+$/).max(128)
+    })
+});
+
+const ChatAuthorizationSnapshot = Envelope.safeExtend({
+    type: z.literal("chat.authorization.snapshot"),
+    payload: z.strictObject({
+        twitchUserIds: z.array(
+            z.string().regex(/^[0-9]+$/).max(128)
+        ).max(10000)
+    })
+});
+
 const TwitchChatMessage = Envelope.safeExtend({
     type: z.literal("twitch.chat.message"),
     payload: z.strictObject({
@@ -184,6 +238,11 @@ const TwitchSubscriptionStatus = Envelope.safeExtend({
 export const BridgeToGatewaySchema = z.discriminatedUnion("type", [
     BridgeHello,
     ChannelRegister,
+    ChatAuthorizationResult,
+    ChatConnectionStatusResult,
+    ChatAuthorizationDisconnectResult,
+    ChatAuthorizationRevoked,
+    ChatAuthorizationSnapshot,
     TwitchChatMessage,
     TwitchSubscriptionStatus
 ]);
@@ -192,6 +251,27 @@ const BridgeReady = Envelope.safeExtend({
     type: z.literal("bridge.ready"),
     payload: z.strictObject({
         gatewayVersion: NonEmptyString
+    })
+});
+
+const ChatAuthorizationRequest = Envelope.safeExtend({
+    type: z.literal("chat.authorization.request"),
+    payload: z.strictObject({
+        twitchUserId: z.string().regex(/^[0-9]+$/).max(128)
+    })
+});
+
+const ChatConnectionStatusRequest = Envelope.safeExtend({
+    type: z.literal("chat.connection.status.request"),
+    payload: z.strictObject({
+        twitchUserId: z.string().regex(/^[0-9]+$/).max(128)
+    })
+});
+
+const ChatAuthorizationDisconnectRequest = Envelope.safeExtend({
+    type: z.literal("chat.authorization.disconnect.request"),
+    payload: z.strictObject({
+        twitchUserId: z.string().regex(/^[0-9]+$/).max(128)
     })
 });
 
@@ -214,10 +294,22 @@ const BridgeAck = Envelope.safeExtend({
     })
 });
 
+const ChatAuthorizationRevokedAck = Envelope.safeExtend({
+    type: z.literal("chat.authorization.revoked.ack"),
+    payload: z.strictObject({
+        twitchUserId: z.string().regex(/^[0-9]+$/).max(128),
+        accepted: z.boolean()
+    })
+});
+
 export const GatewayToBridgeSchema = z.discriminatedUnion("type", [
     BridgeReady,
+    ChatAuthorizationRequest,
+    ChatConnectionStatusRequest,
+    ChatAuthorizationDisconnectRequest,
     ChannelRegisterResult,
-    BridgeAck
+    BridgeAck,
+    ChatAuthorizationRevokedAck
 ]);
 
 export type ValidatedBridgeToGatewayMessage =

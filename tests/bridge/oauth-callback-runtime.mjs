@@ -88,6 +88,7 @@ const oauth = {
             "account-e": ["5005", "streamer_e"],
             "parallel-a": ["6006", "streamer_parallel"],
             "parallel-b": ["6006", "streamer_parallel"],
+            "account-legacy": ["8008", "legacy_streamer"],
             "missing-scope": ["7007", "streamer_scope"]
         };
 
@@ -117,15 +118,24 @@ const service = new TwitchOAuthService({
 });
 
 function getState(streamerId) {
-    const url = new URL(
-        service.createAuthorization(streamerId)
+    const expectedTwitchUserIds = {
+        "streamer-a": "1001",
+        "streamer-b": "2002",
+        "streamer-c": "1001",
+        "streamer-d": "4004",
+        "streamer-scope": "7007",
+        "parallel-one": "6006",
+        "parallel-two": "6006",
+        "cancelled-user": "3003",
+        "http-success": "3003",
+        "http-duplicate": "3003",
+        "http-denied": "4004"
+    };
+    return states.create(
+        streamerId,
+        redirectUri,
+        expectedTwitchUserIds[streamerId]
     );
-
-    const state = url.searchParams.get("state");
-
-    assert.ok(state);
-
-    return state;
 }
 
 async function test(name, callback) {
@@ -159,6 +169,58 @@ try {
                     ?.twitchLogin,
                 "streamer_a"
             );
+        }
+    );
+
+    await test(
+        "Verified owner identity rejects a different OAuth account before token storage",
+        async () => {
+            const authorization =
+                service.createAuthorizationForTwitchUser("9009");
+            const state = new URL(authorization)
+                .searchParams.get("state");
+
+            await assert.rejects(
+                service.completeAuthorization(state, "account-a"),
+                /does not match the verified owner/
+            );
+            assert.equal(tokenStore.get("9009"), null);
+            await assert.rejects(
+                service.completeAuthorization(state, "account-a"),
+                /Invalid or expired OAuth state/
+            );
+        }
+    );
+
+    await test(
+        "Verified Twitch identity keeps a legacy internal streamer ID",
+        async () => {
+            await tokenStore.save({
+                streamerId: "internal-legacy-42",
+                twitchUserId: "8008",
+                twitchLogin: "legacy_streamer",
+                accessToken: "legacy-old-access",
+                refreshToken: "legacy-old-refresh",
+                scopes: ["user:read:chat"],
+                expiresAt: "2027-01-01T00:00:00.000Z",
+                updatedAt: "2026-11-19T00:00:00.000Z"
+            });
+
+            const authorization =
+                service.createAuthorizationForTwitchUser("8008");
+            const state = new URL(authorization)
+                .searchParams.get("state");
+            const result = await service.completeAuthorization(
+                state,
+                "account-legacy"
+            );
+
+            assert.equal(result.streamerId, "internal-legacy-42");
+            assert.equal(
+                tokenStore.get("internal-legacy-42")?.twitchUserId,
+                "8008"
+            );
+            assert.equal(tokenStore.get("8008"), null);
         }
     );
 
@@ -319,8 +381,7 @@ try {
         host: "127.0.0.1",
         port: 0,
         callbackPath: "/auth/twitch/callback",
-        setupKey: "local-test-setup-key",
-        setupStreamerId: "123456789"
+        successRedirectUri: "http://localhost:3007/dashboard"
     });
 
     const port = await server.listen();
@@ -335,10 +396,15 @@ try {
 
             const response = await fetch(
                 `${base}/auth/twitch/callback` +
-                `?state=${state}&code=account-c`
+                `?state=${state}&code=account-c`,
+                { redirect: "manual" }
             );
 
-            assert.equal(response.status, 200);
+            assert.equal(response.status, 303);
+            assert.equal(
+                response.headers.get("location"),
+                "http://localhost:3007/dashboard"
+            );
 
             assert.equal(
                 tokenStore.get("http-success")

@@ -30,6 +30,16 @@ function delay(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+function envelope(type, payload) {
+    return {
+        protocolVersion: 1,
+        messageId: randomUUID(),
+        type,
+        sentAt: new Date().toISOString(),
+        payload
+    };
+}
+
 async function waitFor(predicate, description) {
     const start = Date.now();
 
@@ -208,6 +218,14 @@ async function createGateway(port) {
 
             received.push(result.data);
 
+            if (
+                result.data.type === "chat.authorization.result" ||
+                result.data.type === "chat.authorization.snapshot" ||
+                result.data.type === "chat.authorization.revoked"
+            ) {
+                return;
+            }
+
             if (result.data.type !== "bridge.hello") {
                 ws.close(1008, "Unsupported message");
                 return;
@@ -258,6 +276,13 @@ async function createGateway(port) {
             return handshakeCompleted;
         },
 
+        sendToBridge(message) {
+            const parsed = GatewayToBridgeSchema.parse(message);
+            const ws = connections[0];
+            assert.ok(ws);
+            ws.send(JSON.stringify(parsed));
+        },
+
         async close() {
             for (const ws of connections) {
                 ws.terminate();
@@ -290,13 +315,12 @@ async function portResponds(port) {
 function oauthEnvironment(port, suffix) {
     return {
         BRIDGE_OAUTH_ENABLED: "true",
-        STREAMCONNECT_BOOTSTRAP_STREAMER_ID: "123456789",
         BRIDGE_OAUTH_HOST: "127.0.0.1",
         BRIDGE_OAUTH_PORT: String(port),
         TWITCH_CLIENT_ID: "local-test-client",
         TWITCH_CLIENT_SECRET: "local-test-secret",
         TWITCH_OAUTH_REDIRECT_URI:
-            `http://127.0.0.1:${port}/auth/twitch/callback`,
+            "https://streamconnect.hundekuchenlive.de/bridge/auth/twitch/callback",
         TWITCH_OAUTH_SCOPES: "user:read:chat",
         TWITCH_TOKEN_ENCRYPTION_KEY:
             randomBytes(32).toString("hex"),
@@ -339,11 +363,25 @@ async function startScenario(oauthEnabled) {
         );
 
         assert.equal(gateway.authorized, true);
-        assert.equal(gateway.received.length, 1);
-        assert.equal(
-            gateway.received[0].type,
-            "bridge.hello"
-        );
+        if (oauthEnabled) {
+            await waitFor(
+                () => gateway.received.some(
+                    message =>
+                        message.type ===
+                        "chat.authorization.snapshot"
+                ),
+                "authorization snapshot"
+            );
+            assert.deepEqual(
+                gateway.received.map(message => message.type),
+                ["bridge.hello", "chat.authorization.snapshot"]
+            );
+        } else {
+            assert.deepEqual(
+                gateway.received.map(message => message.type),
+                ["bridge.hello"]
+            );
+        }
 
         if (oauthEnabled) {
             await waitFor(
@@ -433,6 +471,111 @@ try {
                     await portResponds(scenario.oauthPort),
                     true
                 );
+
+                const authorizationRequest = envelope(
+                    "chat.authorization.request",
+                    { twitchUserId: "123456789" }
+                );
+                const acknowledgedId =
+                    authorizationRequest.messageId;
+
+                scenario.gateway.sendToBridge(
+                    authorizationRequest
+                );
+                await waitFor(
+                    () => scenario.gateway.received.some(
+                        message =>
+                            message.type === "chat.authorization.result" &&
+                            message.payload.acknowledgedMessageId ===
+                                acknowledgedId
+                    ),
+                    "Bridge chat authorization URL"
+                );
+
+                const firstResult =
+                    scenario.gateway.received.find(
+                        message =>
+                            message.type === "chat.authorization.result" &&
+                            message.payload.acknowledgedMessageId ===
+                                acknowledgedId
+                    );
+                assert.equal(firstResult.payload.accepted, true);
+
+                const authorizationUrl = new URL(
+                    firstResult.payload.authorizationUrl
+                );
+                assert.equal(
+                    authorizationUrl.origin,
+                    "https://id.twitch.tv"
+                );
+                assert.equal(
+                    authorizationUrl.searchParams.get("client_id"),
+                    "local-test-client"
+                );
+                assert.equal(
+                    authorizationUrl.searchParams.get("redirect_uri"),
+                    "https://streamconnect.hundekuchenlive.de/bridge/auth/twitch/callback"
+                );
+                assert.equal(
+                    authorizationUrl.searchParams.get("scope"),
+                    "user:read:chat"
+                );
+                assert.ok(
+                    authorizationUrl.searchParams.get("state")
+                );
+                assert.equal(
+                    authorizationUrl.searchParams.has("access_token"),
+                    false
+                );
+
+                scenario.gateway.sendToBridge(
+                    authorizationRequest
+                );
+                await waitFor(
+                    () => scenario.gateway.received.filter(
+                        message =>
+                            message.type === "chat.authorization.result" &&
+                            message.payload.acknowledgedMessageId ===
+                                acknowledgedId
+                    ).length === 2,
+                    "Idempotent handoff replay"
+                );
+                const replayResult =
+                    scenario.gateway.received.filter(
+                        message =>
+                            message.type === "chat.authorization.result" &&
+                            message.payload.acknowledgedMessageId ===
+                                acknowledgedId
+                    )[1];
+                assert.equal(
+                    replayResult.payload.authorizationUrl,
+                    firstResult.payload.authorizationUrl
+                );
+
+                const staleRequest = {
+                    ...authorizationRequest,
+                    messageId: randomUUID(),
+                    sentAt: new Date(Date.now() - 16_000).toISOString()
+                };
+                scenario.gateway.sendToBridge(staleRequest);
+                await waitFor(
+                    () => scenario.gateway.received.some(
+                        message =>
+                            message.type === "chat.authorization.result" &&
+                            message.payload.acknowledgedMessageId ===
+                                staleRequest.messageId
+                    ),
+                    "Expired handoff rejection"
+                );
+                const staleResult =
+                    scenario.gateway.received.find(
+                        message =>
+                            message.type === "chat.authorization.result" &&
+                            message.payload.acknowledgedMessageId ===
+                                staleRequest.messageId
+                    );
+                assert.equal(staleResult.payload.accepted, false);
+                assert.equal(staleResult.payload.authorizationUrl, null);
 
                 const result = await requestShutdown(
                     scenario.bridge

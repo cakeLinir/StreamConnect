@@ -1,6 +1,6 @@
 {
     "name":  "hkc-streamconnect",
-    "version":  "0.1.0-beta.1",
+    "version":  "0.1.0-beta.2",
     "private":  true,
     "description":  "HKC StreamConnect - Twitch integration for 7 Days to Die",
     "workspaces":  [
@@ -12,6 +12,8 @@
                     "build":  "npm run build --workspaces --if-present",
                     "typecheck":  "npm run typecheck --workspaces --if-present",
                     "clean":  "npm run clean --workspaces --if-present",
+                    "start:gateway":  "node apps/gateway/dist/index.js",
+                    "start:bridge":  "node apps/bridge/dist/index.js",
                     "test":  "node scripts/run-tests.mjs",
                     "test:shared":  "node scripts/run-tests.mjs --suite shared",
                     "test:gateway":  "node scripts/run-tests.mjs --suite gateway",

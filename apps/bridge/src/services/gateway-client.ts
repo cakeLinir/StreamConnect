@@ -33,6 +33,7 @@ const RECONNECT_MAX_MS = 10000;
 const CLOSE_TIMEOUT_MS = 2000;
 const DELIVERY_TIMEOUT_MS = 60000;
 const MAX_PENDING_MESSAGES = 500;
+const CHAT_AUTHORIZATION_REQUEST_MAX_AGE_MS = 15_000;
 
 function handshakeTimeoutMs(): number {
     const fallback = 5000;
@@ -88,8 +89,40 @@ interface RegistrationState {
     status: "queued" | "inflight" | "accepted" | "rejected";
 }
 
+export type ChatAuthorizationHandler = (
+    twitchUserId: string
+) => Promise<string>;
+
+export interface ChatConnectionStatus {
+    authorized: boolean;
+    eventSubConnected: boolean;
+}
+
+export type ChatConnectionStatusHandler = (
+    twitchUserId: string
+) => ChatConnectionStatus;
+
+export type ChatAuthorizationDisconnectHandler = (
+    twitchUserId: string
+) => Promise<void>;
+
+export type ChatAuthorizationSnapshotProvider = () => string[];
+
 const registrations = new Map<string, RegistrationState>();
 const registrationMessages = new Map<string, string>();
+const authorizationRequests = new Map<
+    string,
+    {
+        expiresAt: number;
+        result: Promise<string | null>;
+    }
+>();
+let chatAuthorizationHandler: ChatAuthorizationHandler | null = null;
+let chatConnectionStatusHandler: ChatConnectionStatusHandler | null = null;
+let chatAuthorizationDisconnectHandler:
+    ChatAuthorizationDisconnectHandler | null = null;
+let chatAuthorizationSnapshotProvider:
+    ChatAuthorizationSnapshotProvider | null = null;
 
 let socket: WebSocket | null = null;
 let ready = false;
@@ -106,6 +139,8 @@ let shutdownPromise: Promise<void> | null = null;
 
 const pending =
     new Map<string, PendingDelivery>();
+const pendingRevocations = new Set<string>();
+const inflightRevocations = new Set<string>();
 
 function clearReconnectTimer(): void {
     if (reconnectTimer !== null) {
@@ -144,6 +179,67 @@ function finishDelivery(
     } else {
         delivery.resolve();
     }
+}
+
+function flushRevocations(): void {
+    const ws = socket;
+    if (stopping || !ready || !ws || ws.readyState !== WebSocket.OPEN) {
+        return;
+    }
+
+    for (const twitchUserId of pendingRevocations) {
+        if (inflightRevocations.has(twitchUserId)) continue;
+        inflightRevocations.add(twitchUserId);
+
+        const message = BridgeToGatewaySchema.parse({
+            protocolVersion: 1,
+            messageId: randomUUID(),
+            type: "chat.authorization.revoked",
+            sentAt: new Date().toISOString(),
+            payload: { twitchUserId }
+        });
+
+        ws.send(JSON.stringify(message), error => {
+            if (!error) return;
+            inflightRevocations.delete(twitchUserId);
+            if (socket === ws && !stopping) ws.terminate();
+        });
+    }
+}
+
+function sendAuthorizationSnapshot(): void {
+    const ws = socket;
+    if (
+        stopping ||
+        !ready ||
+        !ws ||
+        ws.readyState !== WebSocket.OPEN ||
+        !chatAuthorizationSnapshotProvider
+    ) {
+        return;
+    }
+
+    let twitchUserIds: string[];
+    try {
+        twitchUserIds = chatAuthorizationSnapshotProvider();
+    } catch {
+        return;
+    }
+
+    let message: ReturnType<typeof BridgeToGatewaySchema.parse>;
+    try {
+        message = BridgeToGatewaySchema.parse({
+            protocolVersion: 1,
+            messageId: randomUUID(),
+            type: "chat.authorization.snapshot",
+            sentAt: new Date().toISOString(),
+            payload: { twitchUserIds }
+        });
+    } catch {
+        return;
+    }
+
+    ws.send(JSON.stringify(message));
 }
 
 function flushRegistrations(): void {
@@ -195,6 +291,41 @@ export function registerChannel(channel: ChannelRegistration): void {
         status: "queued"
     });
     flushRegistrations();
+}
+
+export function setChatAuthorizationHandler(
+    handler: ChatAuthorizationHandler | null
+): void {
+    chatAuthorizationHandler = handler;
+}
+
+export function setChatConnectionStatusHandler(
+    handler: ChatConnectionStatusHandler | null
+): void {
+    chatConnectionStatusHandler = handler;
+}
+
+export function setChatAuthorizationDisconnectHandler(
+    handler: ChatAuthorizationDisconnectHandler | null
+): void {
+    chatAuthorizationDisconnectHandler = handler;
+}
+
+export function setChatAuthorizationSnapshotProvider(
+    provider: ChatAuthorizationSnapshotProvider | null
+): void {
+    chatAuthorizationSnapshotProvider = provider;
+    sendAuthorizationSnapshot();
+}
+
+export function notifyChatAuthorizationRevoked(
+    twitchUserId: string
+): void {
+    if (!/^[0-9]+$/.test(twitchUserId)) {
+        throw new Error("Invalid Twitch user ID.");
+    }
+    pendingRevocations.add(twitchUserId);
+    flushRevocations();
 }
 
 function flushPending(): void {
@@ -282,6 +413,43 @@ function rejectConnection(
     ) {
         ws.terminate();
     }
+}
+
+function sendChatAuthorizationResult(
+    ws: WebSocket,
+    acknowledgedMessageId: string,
+    authorizationUrl: string | null
+): void {
+    if (
+        stopping ||
+        socket !== ws ||
+        ws.readyState !== WebSocket.OPEN
+    ) {
+        return;
+    }
+
+    const accepted = authorizationUrl !== null;
+    const response = BridgeToGatewaySchema.parse({
+        protocolVersion: 1,
+        messageId: randomUUID(),
+        type: "chat.authorization.result",
+        sentAt: new Date().toISOString(),
+        payload: {
+            acknowledgedMessageId,
+            accepted,
+            authorizationUrl,
+            reason: accepted ? null : "AUTHORIZATION_UNAVAILABLE"
+        }
+    });
+
+    ws.send(JSON.stringify(response), error => {
+        if (error && socket === ws && !stopping) {
+            console.error(
+                "[Bridge] Authorization response send failed."
+            );
+            ws.terminate();
+        }
+    });
 }
 
 function connect(): void {
@@ -437,6 +605,8 @@ function connect(): void {
 
             flushRegistrations();
             flushPending();
+            flushRevocations();
+            sendAuthorizationSnapshot();
             return;
         }
 
@@ -467,6 +637,169 @@ function connect(): void {
                 console.error("[Bridge] Channel registration rejected:",
                     channelId, message.payload.reason ?? "Unknown reason");
             }
+            return;
+        }
+
+        if (message.type === "chat.connection.status.request") {
+            const requestCreatedAt = Date.parse(message.sentAt);
+            const now = Date.now();
+            const handler = chatConnectionStatusHandler;
+            let status: ReturnType<ChatConnectionStatusHandler> | null = null;
+            if (
+                handler &&
+                requestCreatedAt <= now + 5000 &&
+                now - requestCreatedAt <=
+                    CHAT_AUTHORIZATION_REQUEST_MAX_AGE_MS
+            ) {
+                try {
+                    status = handler(message.payload.twitchUserId);
+                } catch {
+                    status = null;
+                }
+            }
+            const response = BridgeToGatewaySchema.parse({
+                protocolVersion: 1,
+                messageId: randomUUID(),
+                type: "chat.connection.status.result",
+                sentAt: new Date().toISOString(),
+                payload: {
+                    acknowledgedMessageId: message.messageId,
+                    accepted: status !== null,
+                    authorized: status?.authorized ?? null,
+                    eventSubConnected: status?.eventSubConnected ?? null,
+                    reason: status ? null : "STATUS_UNAVAILABLE"
+                }
+            });
+            ws.send(JSON.stringify(response));
+            return;
+        }
+
+        if (message.type === "chat.authorization.disconnect.request") {
+            const requestCreatedAt = Date.parse(message.sentAt);
+            const now = Date.now();
+            const handler = chatAuthorizationDisconnectHandler;
+
+            if (
+                !handler ||
+                requestCreatedAt > now + 5000 ||
+                now - requestCreatedAt >
+                    CHAT_AUTHORIZATION_REQUEST_MAX_AGE_MS
+            ) {
+                const rejected = BridgeToGatewaySchema.parse({
+                    protocolVersion: 1,
+                    messageId: randomUUID(),
+                    type: "chat.authorization.disconnect.result",
+                    sentAt: new Date().toISOString(),
+                    payload: {
+                        acknowledgedMessageId: message.messageId,
+                        accepted: false,
+                        reason: "DISCONNECT_UNAVAILABLE"
+                    }
+                });
+                ws.send(JSON.stringify(rejected));
+                return;
+            }
+
+            void handler(message.payload.twitchUserId).then(
+                () => {
+                    if (socket !== ws || ws.readyState !== WebSocket.OPEN) {
+                        return;
+                    }
+                    const response = BridgeToGatewaySchema.parse({
+                        protocolVersion: 1,
+                        messageId: randomUUID(),
+                        type: "chat.authorization.disconnect.result",
+                        sentAt: new Date().toISOString(),
+                        payload: {
+                            acknowledgedMessageId: message.messageId,
+                            accepted: true,
+                            reason: null
+                        }
+                    });
+                    ws.send(JSON.stringify(response));
+                },
+                () => {
+                    if (socket !== ws || ws.readyState !== WebSocket.OPEN) {
+                        return;
+                    }
+                    const response = BridgeToGatewaySchema.parse({
+                        protocolVersion: 1,
+                        messageId: randomUUID(),
+                        type: "chat.authorization.disconnect.result",
+                        sentAt: new Date().toISOString(),
+                        payload: {
+                            acknowledgedMessageId: message.messageId,
+                            accepted: false,
+                            reason: "DISCONNECT_FAILED"
+                        }
+                    });
+                    ws.send(JSON.stringify(response));
+                }
+            );
+            return;
+        }
+
+        if (message.type === "chat.authorization.revoked.ack") {
+            inflightRevocations.delete(message.payload.twitchUserId);
+            if (message.payload.accepted) {
+                pendingRevocations.delete(message.payload.twitchUserId);
+            } else {
+                setTimeout(flushRevocations, 1000).unref();
+            }
+            return;
+        }
+
+        if (message.type === "chat.authorization.request") {
+            const now = Date.now();
+            const requestCreatedAt = Date.parse(message.sentAt);
+            if (
+                requestCreatedAt > now + 5000 ||
+                now - requestCreatedAt >
+                    CHAT_AUTHORIZATION_REQUEST_MAX_AGE_MS
+            ) {
+                sendChatAuthorizationResult(
+                    ws,
+                    message.messageId,
+                    null
+                );
+                return;
+            }
+
+            for (const [requestId, cached] of authorizationRequests) {
+                if (cached.expiresAt <= now) {
+                    authorizationRequests.delete(requestId);
+                }
+            }
+
+            let cached = authorizationRequests.get(message.messageId);
+            if (!cached) {
+                if (authorizationRequests.size >= 1000) {
+                    sendChatAuthorizationResult(
+                        ws,
+                        message.messageId,
+                        null
+                    );
+                    return;
+                }
+
+                const handler = chatAuthorizationHandler;
+                const result = handler
+                    ? handler(message.payload.twitchUserId).catch(() => null)
+                    : Promise.resolve(null);
+                cached = {
+                    expiresAt: now + 20 * 60_000,
+                    result
+                };
+                authorizationRequests.set(message.messageId, cached);
+            }
+
+            cached.result.then(authorizationUrl => {
+                sendChatAuthorizationResult(
+                    ws,
+                    message.messageId,
+                    authorizationUrl
+                );
+            });
             return;
         }
 
@@ -544,6 +877,7 @@ function connect(): void {
                 if (registration.messageId) {
                     registrationMessages.delete(registration.messageId);
                 }
+                inflightRevocations.clear();
                 registration.messageId = null;
                 registration.sentOn = null;
                 registration.status = "queued";
@@ -647,6 +981,10 @@ export function closeGatewayClient():
     clearHandshakeTimer();
     registrations.clear();
     registrationMessages.clear();
+    authorizationRequests.clear();
+    pendingRevocations.clear();
+    inflightRevocations.clear();
+    chatAuthorizationSnapshotProvider = null;
 
     for (const delivery of pending.values()) {
         finishDelivery(

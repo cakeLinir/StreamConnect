@@ -129,9 +129,13 @@ function ownerHttpConfig(): {
 
     const origin = new URL(publicOrigin);
     const redirect = new URL(redirectUri);
+    const localDevelopment =
+        process.env.NODE_ENV !== "production" &&
+        origin.protocol === "http:" &&
+        ["localhost", "127.0.0.1"].includes(origin.hostname);
 
     if (
-        origin.protocol !== "https:" ||
+        (origin.protocol !== "https:" && !localDevelopment) ||
         origin.username ||
         origin.password ||
         origin.search ||
@@ -272,6 +276,35 @@ async function main(): Promise<void> {
             port
         });
 
+        bridge.setChatAuthorizationRevokedHandler(twitchUserId => {
+            const channel = activeChannelRegistry.get(twitchUserId);
+            if (!channel?.isPublic) return;
+
+            const changed = activeChannelRegistry.setPublic(
+                channel.channelId,
+                twitchUserId,
+                false
+            );
+            if (changed) {
+                hud?.refreshChannelPublication(channel.channelId);
+            }
+        });
+
+        bridge.setChatAuthorizationSnapshotHandler(twitchUserIds => {
+            const authorized = new Set(twitchUserIds);
+            for (const channel of activeChannelRegistry.listPublic()) {
+                if (authorized.has(channel.ownerTwitchId)) continue;
+                const changed = activeChannelRegistry.setPublic(
+                    channel.channelId,
+                    channel.ownerTwitchId,
+                    false
+                );
+                if (changed) {
+                    hud?.refreshChannelPublication(channel.channelId);
+                }
+            }
+        });
+
         // Only READY HUD sessions with an authorized channel selection
         // are eligible. Do not queue messages for unrelated recipients.
         const activeHudForDelivery = hud;
@@ -333,6 +366,30 @@ async function main(): Promise<void> {
                 states: new OwnerOAuthStateStore(),
                 sessions: ownerSessions,
                 registry,
+                requestChatAuthorization(twitchUserId) {
+                    if (!bridge) {
+                        throw new Error("Bridge is unavailable.");
+                    }
+                    return bridge.requestChatAuthorization(
+                        twitchUserId
+                    );
+                },
+                getChatAuthorizationStatus(twitchUserId) {
+                    if (!bridge) {
+                        throw new Error("Bridge is unavailable.");
+                    }
+                    return bridge.getChatConnectionStatus(
+                        twitchUserId
+                    );
+                },
+                disconnectChatAuthorization(twitchUserId) {
+                    if (!bridge) {
+                        throw new Error("Bridge is unavailable.");
+                    }
+                    return bridge.disconnectChatAuthorization(
+                        twitchUserId
+                    );
+                },
                 onPublicationChanged(channelId) {
                     activeHudForPublication.refreshChannelPublication(channelId);
                 }
@@ -424,6 +481,8 @@ async function main(): Promise<void> {
                         activeBridge.setPersistedChatHandler(null);
                         activeBridge.setChannelRegistrationHandler(null);
                         activeBridge.setPublicationResolver(null);
+                        activeBridge.setChatAuthorizationRevokedHandler(null);
+                        activeBridge.setChatAuthorizationSnapshotHandler(null);
                         await activeHud.close();
                     } catch (error) {
                         errors.push(error);
@@ -528,6 +587,8 @@ async function main(): Promise<void> {
             bridge?.setPersistedChatHandler(null);
             bridge?.setChannelRegistrationHandler(null);
             bridge?.setPublicationResolver(null);
+            bridge?.setChatAuthorizationRevokedHandler(null);
+            bridge?.setChatAuthorizationSnapshotHandler(null);
             await hud?.close();
         } catch (cleanupError) {
             console.error(

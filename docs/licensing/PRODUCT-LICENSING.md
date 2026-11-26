@@ -54,7 +54,7 @@ Commercial release authorization: Not granted.
 
 ## Release boundaries
 
-Release 0.1.0-beta.1 remains an internal technical beta.
+Release 0.1.0-beta.2 remains an internal technical beta.
 
 The commercial license system must be implemented and
 accepted separately before commercial distribution.

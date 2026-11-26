@@ -29,7 +29,6 @@ function gatewayPort(): number {
     ) {
         throw new Error("Invalid GATEWAY_BRIDGE_PORT.");
     }
-
     return port;
 }
 
@@ -75,6 +74,36 @@ export type ChannelRegistrationHandler = (
     ownerTwitchId: string
 ) => void;
 
+export interface ChatConnectionStatus {
+    authorized: boolean;
+    eventSubConnected: boolean;
+}
+
+export type ChatAuthorizationRevokedHandler = (
+    twitchUserId: string
+) => void;
+
+export type ChatAuthorizationSnapshotHandler = (
+    twitchUserIds: readonly string[]
+) => void;
+
+interface PendingChatAuthorization {
+    socket: WebSocket;
+    resolve(authorizationUrl: string): void;
+    reject(error: Error): void;
+    timeout: ReturnType<typeof setTimeout>;
+}
+
+interface PendingControlRequest {
+    socket: WebSocket;
+    type: "status" | "disconnect";
+    resolveStatus?(
+        status: ChatConnectionStatus
+    ): void;
+    resolveDisconnect?(): void;
+    reject(error: Error): void;
+    timeout: ReturnType<typeof setTimeout>;
+}
 
 
 export interface GatewayRuntime {
@@ -88,6 +117,26 @@ export interface GatewayRuntime {
 
     setPublicationResolver(
         resolver: PublicationResolver | null
+    ): void;
+
+    requestChatAuthorization(
+        twitchUserId: string
+    ): Promise<string>;
+
+    getChatConnectionStatus(
+        twitchUserId: string
+    ): Promise<ChatConnectionStatus>;
+
+    disconnectChatAuthorization(
+        twitchUserId: string
+    ): Promise<void>;
+
+    setChatAuthorizationRevokedHandler(
+        handler: ChatAuthorizationRevokedHandler | null
+    ): void;
+
+    setChatAuthorizationSnapshotHandler(
+        handler: ChatAuthorizationSnapshotHandler | null
     ): void;
 
     readonly messageStore: MessageStore;
@@ -107,6 +156,93 @@ export async function startBridgeServer():
     let publicationResolver: PublicationResolver | null = null;
     let persistedChatHandler: PersistedChatHandler | null = null;
     let channelRegistrationHandler: ChannelRegistrationHandler | null = null;
+    let chatAuthorizationRevokedHandler:
+        ChatAuthorizationRevokedHandler | null = null;
+    let chatAuthorizationSnapshotHandler:
+        ChatAuthorizationSnapshotHandler | null = null;
+    let pendingAuthorizationSnapshot: string[] | null = null;
+    let activeBridge: WebSocket | null = null;
+    const pendingChatAuthorizations =
+        new Map<string, PendingChatAuthorization>();
+    const pendingControlRequests =
+        new Map<string, PendingControlRequest>();
+
+    function settleChatAuthorization(
+        messageId: string,
+        error?: Error,
+        authorizationUrl?: string
+    ): void {
+        const pending = pendingChatAuthorizations.get(messageId);
+        if (!pending) return;
+
+        pendingChatAuthorizations.delete(messageId);
+        clearTimeout(pending.timeout);
+
+        if (error) pending.reject(error);
+        else pending.resolve(authorizationUrl!);
+    }
+
+    function rejectBridgeAuthorizations(
+        ws: WebSocket,
+        message: string
+    ): void {
+        for (const [messageId, pending] of pendingChatAuthorizations) {
+            if (pending.socket === ws) {
+                settleChatAuthorization(
+                    messageId,
+                    new Error(message)
+                );
+            }
+        }
+    }
+
+    function settleControlRequest(
+        messageId: string,
+        error?: Error,
+        status?: ChatConnectionStatus
+    ): void {
+        const pending = pendingControlRequests.get(messageId);
+        if (!pending) return;
+
+        pendingControlRequests.delete(messageId);
+        clearTimeout(pending.timeout);
+
+        if (error) {
+            pending.reject(error);
+        } else if (pending.type === "status" && status) {
+            pending.resolveStatus?.(status);
+        } else if (pending.type === "disconnect") {
+            pending.resolveDisconnect?.();
+        } else {
+            pending.reject(new Error("Bridge returned an invalid status."));
+        }
+    }
+
+    function rejectBridgeControlRequests(
+        ws: WebSocket,
+        message: string
+    ): void {
+        for (const [messageId, pending] of pendingControlRequests) {
+            if (pending.socket === ws) {
+                settleControlRequest(
+                    messageId,
+                    new Error(message)
+                );
+            }
+        }
+    }
+
+    function applyAuthorizationSnapshot(
+        twitchUserIds: readonly string[]
+    ): void {
+        if (!chatAuthorizationSnapshotHandler) {
+            pendingAuthorizationSnapshot = [...twitchUserIds];
+            return;
+        }
+
+        chatAuthorizationSnapshotHandler(twitchUserIds);
+        pendingAuthorizationSnapshot = null;
+    }
 
     console.log(
         "[Gateway] SQLite message store initialized."
@@ -229,6 +365,7 @@ export async function startBridgeServer():
                 }
 
                 initialized = true;
+                activeBridge = ws;
 
                 ws.send(envelope("bridge.ready", {
                     gatewayVersion: APP_VERSION
@@ -245,6 +382,160 @@ export async function startBridgeServer():
                     1008,
                     "Handshake required"
                 );
+                return;
+            }
+
+            if (message.type === "chat.authorization.result") {
+                const pending = pendingChatAuthorizations.get(
+                    message.payload.acknowledgedMessageId
+                );
+
+                if (!pending || pending.socket !== ws) return;
+
+                if (
+                    !message.payload.accepted ||
+                    !message.payload.authorizationUrl
+                ) {
+                    settleChatAuthorization(
+                        message.payload.acknowledgedMessageId,
+                        new Error("Bridge could not start chat authorization.")
+                    );
+                    return;
+                }
+
+                let authorizationUrl: URL;
+                try {
+                    authorizationUrl = new URL(
+                        message.payload.authorizationUrl
+                    );
+                } catch {
+                    settleChatAuthorization(
+                        message.payload.acknowledgedMessageId,
+                        new Error("Bridge returned an invalid authorization URL.")
+                    );
+                    return;
+                }
+
+                if (
+                    authorizationUrl.origin !== "https://id.twitch.tv" ||
+                    authorizationUrl.pathname !== "/oauth2/authorize"
+                ) {
+                    settleChatAuthorization(
+                        message.payload.acknowledgedMessageId,
+                        new Error("Bridge returned an invalid authorization URL.")
+                    );
+                    return;
+                }
+
+                settleChatAuthorization(
+                    message.payload.acknowledgedMessageId,
+                    undefined,
+                    authorizationUrl.toString()
+                );
+                return;
+            }
+
+            if (message.type === "chat.connection.status.result") {
+                const pending = pendingControlRequests.get(
+                    message.payload.acknowledgedMessageId
+                );
+                if (
+                    !pending ||
+                    pending.socket !== ws ||
+                    pending.type !== "status"
+                ) {
+                    return;
+                }
+
+                if (
+                    !message.payload.accepted ||
+                    message.payload.authorized === null ||
+                    message.payload.eventSubConnected === null
+                ) {
+                    settleControlRequest(
+                        message.payload.acknowledgedMessageId,
+                        new Error("Bridge status is unavailable.")
+                    );
+                    return;
+                }
+
+                settleControlRequest(
+                    message.payload.acknowledgedMessageId,
+                    undefined,
+                    {
+                        authorized: message.payload.authorized,
+                        eventSubConnected:
+                            message.payload.eventSubConnected
+                    }
+                );
+                return;
+            }
+
+            if (message.type === "chat.authorization.disconnect.result") {
+                const pending = pendingControlRequests.get(
+                    message.payload.acknowledgedMessageId
+                );
+                if (
+                    !pending ||
+                    pending.socket !== ws ||
+                    pending.type !== "disconnect"
+                ) {
+                    return;
+                }
+
+                settleControlRequest(
+                    message.payload.acknowledgedMessageId,
+                    message.payload.accepted
+                        ? undefined
+                        : new Error("Bridge could not revoke chat authorization.")
+                );
+                return;
+            }
+
+            if (message.type === "chat.authorization.revoked") {
+                try {
+                    chatAuthorizationRevokedHandler?.(
+                        message.payload.twitchUserId
+                    );
+                    ws.send(envelope(
+                        "chat.authorization.revoked.ack",
+                        {
+                            twitchUserId:
+                                message.payload.twitchUserId,
+                            accepted: true
+                        }
+                    ));
+                } catch (error) {
+                    console.error(
+                        "[Gateway] Failed to apply Twitch authorization revocation:",
+                        error instanceof Error ? error.message : "Unknown error"
+                    );
+                    ws.send(envelope(
+                        "chat.authorization.revoked.ack",
+                        {
+                            twitchUserId:
+                                message.payload.twitchUserId,
+                            accepted: false
+                        }
+                    ));
+                }
+                return;
+            }
+
+            if (message.type === "chat.authorization.snapshot") {
+                try {
+                    applyAuthorizationSnapshot(
+                        message.payload.twitchUserIds
+                    );
+                } catch (error) {
+                    console.error(
+                        "[Gateway] Failed to reconcile Twitch authorization snapshot:",
+                        error instanceof Error ? error.message : "Unknown error"
+                    );
+                    pendingAuthorizationSnapshot = [
+                        ...message.payload.twitchUserIds
+                    ];
+                }
                 return;
             }
 
@@ -373,6 +664,15 @@ export async function startBridgeServer():
         });
 
         ws.on("close", () => {
+            if (activeBridge === ws) activeBridge = null;
+            rejectBridgeAuthorizations(
+                ws,
+                "Bridge disconnected during chat authorization."
+            );
+            rejectBridgeControlRequests(
+                ws,
+                "Bridge disconnected during owner request."
+            );
             console.log(
                 "[Gateway] Bridge disconnected."
             );
@@ -392,6 +692,18 @@ export async function startBridgeServer():
         }
 
         stopping = true;
+        for (const messageId of pendingChatAuthorizations.keys()) {
+            settleChatAuthorization(
+                messageId,
+                new Error("Gateway is shutting down.")
+            );
+        }
+        for (const messageId of pendingControlRequests.keys()) {
+            settleControlRequest(
+                messageId,
+                new Error("Gateway is shutting down.")
+            );
+        }
 
         closePromise = (async () => {
             let failure: unknown = null;
@@ -506,6 +818,101 @@ export async function startBridgeServer():
 
     return {
         messageStore,
+        requestChatAuthorization(twitchUserId) {
+            if (!/^[0-9]+$/.test(twitchUserId)) {
+                return Promise.reject(
+                    new Error("Verified Twitch user ID is required.")
+                );
+            }
+
+            const ws = activeBridge;
+            if (
+                !ws ||
+                ws.readyState !== WebSocket.OPEN
+            ) {
+                return Promise.reject(
+                    new Error("Bridge is not connected.")
+                );
+            }
+
+            const messageId = randomUUID();
+            const serialized = JSON.stringify({
+                protocolVersion: PROTOCOL_VERSION,
+                messageId,
+                type: "chat.authorization.request",
+                sentAt: new Date().toISOString(),
+                payload: { twitchUserId }
+            });
+
+            return new Promise<string>((resolve, reject) => {
+                const timeout = setTimeout(() => {
+                    settleChatAuthorization(
+                        messageId,
+                        new Error("Bridge authorization handoff timed out.")
+                    );
+                }, 15_000);
+
+                pendingChatAuthorizations.set(messageId, {
+                    socket: ws,
+                    resolve,
+                    reject,
+                    timeout
+                });
+
+                ws.send(serialized, error => {
+                    if (error) {
+                        settleChatAuthorization(
+                            messageId,
+                            new Error("Bridge authorization handoff failed.")
+                        );
+                    }
+                });
+            });
+        },
+        getChatConnectionStatus(twitchUserId) {
+            return new Promise<ChatConnectionStatus>(
+                (resolve, reject) => {
+                    sendControlRequest(
+                        "status",
+                        "chat.connection.status.request",
+                        twitchUserId,
+                        resolve,
+                        undefined,
+                        reject
+                    );
+                }
+            );
+        },
+        disconnectChatAuthorization(twitchUserId) {
+            return new Promise<void>((resolve, reject) => {
+                sendControlRequest(
+                    "disconnect",
+                    "chat.authorization.disconnect.request",
+                    twitchUserId,
+                    undefined,
+                    resolve,
+                    reject
+                );
+            });
+        },
+        setChatAuthorizationRevokedHandler(handler) {
+            chatAuthorizationRevokedHandler = handler;
+        },
+        setChatAuthorizationSnapshotHandler(handler) {
+            chatAuthorizationSnapshotHandler = handler;
+            if (handler && pendingAuthorizationSnapshot) {
+                try {
+                    applyAuthorizationSnapshot(
+                        pendingAuthorizationSnapshot
+                    );
+                } catch (error) {
+                    console.error(
+                        "[Gateway] Failed to apply pending Twitch authorization snapshot:",
+                        error instanceof Error ? error.message : "Unknown error"
+                    );
+                }
+            }
+        },
         setPersistedChatHandler(handler) {
             persistedChatHandler = handler;
         },
@@ -520,5 +927,72 @@ export async function startBridgeServer():
 
         close
     };
+
+    function sendControlRequest(
+        type: "status" | "disconnect",
+        messageType:
+            | "chat.connection.status.request"
+            | "chat.authorization.disconnect.request",
+        twitchUserId: string,
+        resolveStatus:
+            | ((status: ChatConnectionStatus) => void)
+            | undefined,
+        resolveDisconnect: (() => void) | undefined,
+        reject: (error: Error) => void
+    ): void {
+        if (!/^[0-9]+$/.test(twitchUserId)) {
+            reject(new Error("Verified Twitch user ID is required."));
+            return;
+        }
+
+        const ws = activeBridge;
+        if (!ws || ws.readyState !== WebSocket.OPEN) {
+            reject(new Error("Bridge is not connected."));
+            return;
+        }
+
+        const messageId = randomUUID();
+        const serialized = JSON.stringify({
+            protocolVersion: PROTOCOL_VERSION,
+            messageId,
+            type: messageType,
+            sentAt: new Date().toISOString(),
+            payload: { twitchUserId }
+        });
+
+        const timeout = setTimeout(() => {
+            settleControlRequest(
+                messageId,
+                new Error("Bridge owner request timed out.")
+            );
+        }, type === "status" ? 5000 : 35_000);
+
+        const pending: PendingControlRequest = type === "status"
+            ? {
+                socket: ws,
+                type,
+                reject,
+                timeout,
+                resolveStatus
+            }
+            : {
+                socket: ws,
+                type,
+                reject,
+                timeout,
+                resolveDisconnect
+            };
+
+        pendingControlRequests.set(messageId, pending);
+
+        ws.send(serialized, error => {
+            if (error) {
+                settleControlRequest(
+                    messageId,
+                    new Error("Bridge owner request failed.")
+                );
+            }
+        });
+    }
 
 }

@@ -26,7 +26,7 @@ export class OwnerOAuthStateStore {
             throw new Error("Invalid redirect URI.");
         }
 
-        this.prune();
+        this.cleanup();
 
         if (this.states.size >= this.maxPending) {
             throw new Error("OAuth state capacity exceeded.");
@@ -57,12 +57,17 @@ export class OwnerOAuthStateStore {
         return entry;
     }
 
-    private prune(): void {
+    cleanup(): number {
         const now = Date.now();
+        let removed = 0;
+
         for (const [state, entry] of this.states) {
             if (entry.expiresAt <= now) {
                 this.states.delete(state);
+                removed++;
             }
         }
+
+        return removed;
     }
 }

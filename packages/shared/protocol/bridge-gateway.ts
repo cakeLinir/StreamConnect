@@ -26,6 +26,45 @@ export type BridgeToGatewayMessage =
         }
     >
     | ProtocolEnvelope<
+        "chat.authorization.result",
+        {
+            acknowledgedMessageId: string;
+            accepted: boolean;
+            authorizationUrl: string | null;
+            reason: string | null;
+        }
+    >
+    | ProtocolEnvelope<
+        "chat.connection.status.result",
+        {
+            acknowledgedMessageId: string;
+            accepted: boolean;
+            authorized: boolean | null;
+            eventSubConnected: boolean | null;
+            reason: string | null;
+        }
+    >
+    | ProtocolEnvelope<
+        "chat.authorization.disconnect.result",
+        {
+            acknowledgedMessageId: string;
+            accepted: boolean;
+            reason: string | null;
+        }
+    >
+    | ProtocolEnvelope<
+        "chat.authorization.revoked",
+        {
+            twitchUserId: string;
+        }
+    >
+    | ProtocolEnvelope<
+        "chat.authorization.snapshot",
+        {
+            twitchUserIds: string[];
+        }
+    >
+    | ProtocolEnvelope<
         "twitch.chat.message",
         {
             eventSubMessageId: string;
@@ -60,6 +99,24 @@ export type GatewayToBridgeMessage =
         }
     >
     | ProtocolEnvelope<
+        "chat.authorization.request",
+        {
+            twitchUserId: string;
+        }
+    >
+    | ProtocolEnvelope<
+        "chat.connection.status.request",
+        {
+            twitchUserId: string;
+        }
+    >
+    | ProtocolEnvelope<
+        "chat.authorization.disconnect.request",
+        {
+            twitchUserId: string;
+        }
+    >
+    | ProtocolEnvelope<
         "channel.register.result",
         {
             acknowledgedMessageId: string;
@@ -74,5 +131,12 @@ export type GatewayToBridgeMessage =
             eventSubMessageId: string | null;
             accepted: boolean;
             reason: string | null;
+        }
+    >
+    | ProtocolEnvelope<
+        "chat.authorization.revoked.ack",
+        {
+            twitchUserId: string;
+            accepted: boolean;
         }
     >;

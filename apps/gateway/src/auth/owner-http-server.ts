@@ -10,11 +10,31 @@ import { OwnerOAuthStateStore } from "./owner-oauth-state-store.js";
 import { OwnerSessionStore } from "./owner-session-store.js";
 import { OwnerTwitchClient } from "./owner-twitch-client.js";
 import type { ChannelRegistryStore } from "./channel-registry-store.js";
+import {
+    OWNER_DASHBOARD_HTML,
+    OWNER_LANDING_HTML,
+    OWNER_PORTAL_CSS,
+    OWNER_PORTAL_JS
+} from "./owner-portal.js";
 
-const SESSION_COOKIE = "__Host-hkc_owner";
-const BINDING_COOKIE = "__Host-hkc_oauth";
 const SESSION_AGE = 12 * 60 * 60;
 const STATE_AGE = 10 * 60;
+const PORTAL_CSP = [
+    "default-src 'none'",
+    "script-src 'self'",
+    "style-src 'self'",
+    "connect-src 'self'",
+    "img-src 'self'",
+    "base-uri 'none'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+    "object-src 'none'"
+].join("; ");
+
+export interface OwnerChatAuthorizationStatus {
+    authorized: boolean;
+    eventSubConnected: boolean;
+}
 
 export interface OwnerHttpServerOptions {
     publicOrigin: string;
@@ -24,6 +44,15 @@ export interface OwnerHttpServerOptions {
     states: OwnerOAuthStateStore;
     sessions: OwnerSessionStore;
     registry: ChannelRegistryStore;
+    requestChatAuthorization?: (
+        twitchUserId: string
+    ) => Promise<string>;
+    getChatAuthorizationStatus?: (
+        twitchUserId: string
+    ) => Promise<OwnerChatAuthorizationStatus>;
+    disconnectChatAuthorization?: (
+        twitchUserId: string
+    ) => Promise<void>;
     onPublicationChanged?: (channelId: string) => void;
     secureCookies?: boolean;
 }
@@ -51,17 +80,6 @@ function digest(value: string): Buffer {
     return createHash("sha256").update(value).digest();
 }
 
-function equalSecret(a: string, b: string): boolean {
-    if (
-        !/^[A-Za-z0-9_-]{43}$/.test(a) ||
-        !/^[A-Za-z0-9_-]{43}$/.test(b)
-    ) {
-        return false;
-    }
-
-    return timingSafeEqual(digest(a), digest(b));
-}
-
 function send(
     response: ServerResponse,
     status: number,
@@ -73,10 +91,42 @@ function send(
         "Referrer-Policy": "no-referrer",
         "X-Content-Type-Options": "nosniff",
         "X-Frame-Options": "DENY",
-        "Content-Security-Policy": "default-src 'none'"
+        "Content-Security-Policy": PORTAL_CSP,
+        "Cross-Origin-Opener-Policy": "same-origin",
+        "Permissions-Policy": "camera=(), microphone=(), geolocation=()"
     });
 
     response.end(JSON.stringify(body));
+}
+
+function sendAsset(
+    response: ServerResponse,
+    status: number,
+    contentType: string,
+    body: string
+): void {
+    response.writeHead(status, {
+        "Content-Type": contentType,
+        "Cache-Control": "no-store",
+        "Referrer-Policy": "no-referrer",
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+        "Content-Security-Policy": PORTAL_CSP,
+        "Cross-Origin-Opener-Policy": "same-origin",
+        "Permissions-Policy": "camera=(), microphone=(), geolocation=()"
+    });
+    response.end(body);
+}
+
+function sessionCookieName(secure: boolean): string {
+    return secure ? "__Host-hkc_owner" : "hkc_owner";
+}
+
+function bindingCookieName(state: string, secure: boolean): string {
+    const prefix = secure
+        ? "__Host-hkc_oauth_"
+        : "hkc_oauth_";
+    return `${prefix}${state}`;
 }
 
 function cookie(
@@ -180,7 +230,20 @@ export async function startOwnerHttpServer(
         throw new Error("Invalid owner HTTP port.");
     }
 
-    const pendingBindings = new Map<string, string>();
+    const pendingBindings = new Map<
+        string,
+        { digest: Buffer; expiresAt: number }
+    >();
+
+    function prunePendingBindings(): void {
+        const now = Date.now();
+        for (const [state, binding] of pendingBindings) {
+            if (binding.expiresAt <= now) {
+                pendingBindings.delete(state);
+            }
+        }
+        options.states.cleanup();
+    }
 
     const server = createServer((request, response) => {
         void handle(request, response).catch(error => {
@@ -215,6 +278,9 @@ export async function startOwnerHttpServer(
             method === "GET" &&
             url.pathname === "/auth/twitch/start"
         ) {
+            prunePendingBindings();
+            const now = Date.now();
+
             if (pendingBindings.size >= 1000) {
                 send(response, 429, {
                     error: "Too many pending authorizations."
@@ -227,7 +293,11 @@ export async function startOwnerHttpServer(
             );
 
             const binding = randomBytes(32).toString("base64url");
-            pendingBindings.set(state, digest(binding).toString("hex"));
+            const bindingCookie = bindingCookieName(state, secure);
+            pendingBindings.set(state, {
+                digest: digest(binding),
+                expiresAt: now + STATE_AGE * 1000
+            });
 
             const authorizationUrl =
                 options.oauth.authorizationUrl(state);
@@ -235,7 +305,7 @@ export async function startOwnerHttpServer(
             response.writeHead(302, {
                 Location: authorizationUrl,
                 "Set-Cookie": cookie(
-                    BINDING_COOKIE,
+                    bindingCookie,
                     binding,
                     STATE_AGE,
                     secure
@@ -252,11 +322,19 @@ export async function startOwnerHttpServer(
             url.pathname === "/auth/twitch/callback"
         ) {
             const state = url.searchParams.get("state") ?? "";
-            const binding = jar.get(BINDING_COOKIE) ?? "";
+            const cookieState =
+                /^[A-Za-z0-9_-]{43}$/.test(state)
+                    ? state
+                    : "invalid";
+            const bindingCookie = bindingCookieName(
+                cookieState,
+                secure
+            );
+            const binding = jar.get(bindingCookie) ?? "";
 
             response.setHeader(
                 "Set-Cookie",
-                cookie(BINDING_COOKIE, "", 0, secure)
+                cookie(bindingCookie, "", 0, secure)
             );
 
             const expectedBinding = pendingBindings.get(state);
@@ -268,9 +346,10 @@ export async function startOwnerHttpServer(
                 !pending ||
                 pending.redirectUri !== options.redirectUri ||
                 !expectedBinding ||
-                !equalSecret(binding, binding) ||
+                expectedBinding.expiresAt <= Date.now() ||
+                !/^[A-Za-z0-9_-]{43}$/.test(binding) ||
                 !timingSafeEqual(
-                    Buffer.from(expectedBinding, "hex"),
+                    expectedBinding.digest,
                     digest(binding)
                 )
             ) {
@@ -304,6 +383,20 @@ export async function startOwnerHttpServer(
                 return;
             }
 
+            try {
+                options.registry.register(
+                    identity.twitchUserId,
+                    identity.login,
+                    identity.login,
+                    identity.twitchUserId
+                );
+            } catch {
+                send(response, 503, {
+                    error: "Unable to register Twitch channel."
+                });
+                return;
+            }
+
             let session;
 
             try {
@@ -322,9 +415,9 @@ export async function startOwnerHttpServer(
             response.writeHead(302, {
                 Location: `${publicOrigin}/`,
                 "Set-Cookie": [
-                    cookie(BINDING_COOKIE, "", 0, secure),
+                    cookie(bindingCookie, "", 0, secure),
                     cookie(
-                        SESSION_COOKIE,
+                        sessionCookieName(secure),
                         session,
                         SESSION_AGE,
                         secure
@@ -337,8 +430,66 @@ export async function startOwnerHttpServer(
             return;
         }
 
-        const token = jar.get(SESSION_COOKIE) ?? "";
+        if (method === "GET" && url.pathname === "/assets/portal.css") {
+            sendAsset(
+                response,
+                200,
+                "text/css; charset=utf-8",
+                OWNER_PORTAL_CSS
+            );
+            return;
+        }
+
+        if (method === "GET" && url.pathname === "/assets/portal.js") {
+            sendAsset(
+                response,
+                200,
+                "text/javascript; charset=utf-8",
+                OWNER_PORTAL_JS
+            );
+            return;
+        }
+
+        const token = jar.get(sessionCookieName(secure)) ?? "";
         const identity = options.sessions.get(token);
+
+        if (method === "GET" && url.pathname === "/") {
+            if (identity) {
+                response.writeHead(302, {
+                    Location: "/dashboard",
+                    "Cache-Control": "no-store",
+                    "Referrer-Policy": "no-referrer"
+                });
+                response.end();
+            } else {
+                sendAsset(
+                    response,
+                    200,
+                    "text/html; charset=utf-8",
+                    OWNER_LANDING_HTML
+                );
+            }
+            return;
+        }
+
+        if (method === "GET" && url.pathname === "/dashboard") {
+            if (!identity) {
+                response.writeHead(302, {
+                    Location: "/",
+                    "Cache-Control": "no-store",
+                    "Referrer-Policy": "no-referrer"
+                });
+                response.end();
+            } else {
+                sendAsset(
+                    response,
+                    200,
+                    "text/html; charset=utf-8",
+                    OWNER_DASHBOARD_HTML
+                );
+            }
+            return;
+        }
 
         if (
             method === "GET" &&
@@ -351,13 +502,50 @@ export async function startOwnerHttpServer(
                 return;
             }
 
-            const channel = options.registry.get(
+            let chatAuthorization:
+                OwnerChatAuthorizationStatus | null = null;
+
+            if (options.getChatAuthorizationStatus) {
+                try {
+                    chatAuthorization =
+                        await options.getChatAuthorizationStatus(
+                            identity.twitchUserId
+                        );
+                } catch {
+                    chatAuthorization = null;
+                }
+            }
+
+            let channel = options.registry.get(
                 identity.twitchUserId
             );
 
+            if (
+                channel?.isPublic &&
+                chatAuthorization?.authorized === false
+            ) {
+                const changed = options.registry.setPublic(
+                    channel.channelId,
+                    identity.twitchUserId,
+                    false
+                );
+                if (changed) {
+                    options.onPublicationChanged?.(channel.channelId);
+                }
+                channel = options.registry.get(
+                    identity.twitchUserId
+                );
+            }
+
             send(response, 200, {
                 identity,
-                channel
+                channel,
+                chatAuthorization: {
+                    authorized:
+                        chatAuthorization?.authorized ?? null,
+                    eventSubConnected:
+                        chatAuthorization?.eventSubConnected ?? null
+                }
             });
             return;
         }
@@ -366,7 +554,9 @@ export async function startOwnerHttpServer(
             method === "POST" &&
             (
                 url.pathname === "/api/owner/logout" ||
-                url.pathname === "/api/owner/channel/publication"
+                url.pathname === "/api/owner/channel/publication" ||
+                url.pathname === "/api/owner/chat-authorization" ||
+                url.pathname === "/api/owner/chat-authorization/disconnect"
             );
 
         if (mutation) {
@@ -392,10 +582,143 @@ export async function startOwnerHttpServer(
 
                 response.setHeader(
                     "Set-Cookie",
-                    cookie(SESSION_COOKIE, "", 0, secure)
+                    cookie(
+                        sessionCookieName(secure),
+                        "",
+                        0,
+                        secure
+                    )
                 );
 
                 send(response, 200, { loggedOut: true });
+                return;
+            }
+
+            if (
+                url.pathname ===
+                "/api/owner/chat-authorization/disconnect"
+            ) {
+                if (!options.disconnectChatAuthorization) {
+                    send(response, 503, {
+                        error: "Chat disconnection is unavailable."
+                    });
+                    return;
+                }
+
+                if (
+                    request.headers["content-type"]?.split(";")[0]
+                        ?.trim().toLowerCase() !== "application/json"
+                ) {
+                    send(response, 415, {
+                        error: "JSON content type required."
+                    });
+                    return;
+                }
+
+                let body: Record<string, unknown>;
+                try {
+                    body = await readJson(request);
+                } catch {
+                    send(response, 400, {
+                        error: "Invalid request body."
+                    });
+                    return;
+                }
+                if (Object.keys(body).length !== 0) {
+                    send(response, 400, {
+                        error: "Chat disconnection does not accept an identity override."
+                    });
+                    return;
+                }
+
+                try {
+                    await options.disconnectChatAuthorization(
+                        identity.twitchUserId
+                    );
+                    const channel = options.registry.get(
+                        identity.twitchUserId
+                    );
+                    if (channel?.isPublic) {
+                        const changed = options.registry.setPublic(
+                            channel.channelId,
+                            identity.twitchUserId,
+                            false
+                        );
+                        if (changed) {
+                            options.onPublicationChanged?.(
+                                channel.channelId
+                            );
+                        }
+                    }
+                    send(response, 200, {
+                        disconnected: true
+                    });
+                } catch {
+                    send(response, 503, {
+                        error: "Unable to fully revoke Twitch chat authorization."
+                    });
+                }
+                return;
+            }
+
+            if (url.pathname === "/api/owner/chat-authorization") {
+                if (!options.requestChatAuthorization) {
+                    send(response, 503, {
+                        error: "Chat authorization is unavailable."
+                    });
+                    return;
+                }
+
+                if (
+                    request.headers["content-type"]?.split(";")[0]
+                        ?.trim().toLowerCase() !== "application/json"
+                ) {
+                    send(response, 415, {
+                        error: "JSON content type required."
+                    });
+                    return;
+                }
+
+                let body: Record<string, unknown>;
+                try {
+                    body = await readJson(request);
+                } catch {
+                    send(response, 400, {
+                        error: "Invalid request body."
+                    });
+                    return;
+                }
+
+                if (Object.keys(body).length !== 0) {
+                    send(response, 400, {
+                        error: "Chat authorization does not accept an identity override."
+                    });
+                    return;
+                }
+
+                try {
+                    const authorizationUrl =
+                        await options.requestChatAuthorization(
+                            identity.twitchUserId
+                        );
+                    const parsed = new URL(authorizationUrl);
+
+                    if (
+                        parsed.origin !== "https://id.twitch.tv" ||
+                        parsed.pathname !== "/oauth2/authorize"
+                    ) {
+                        throw new Error("Invalid authorization URL.");
+                    }
+
+                    send(response, 200, {
+                        authorizationUrl: parsed.toString()
+                    });
+                } catch {
+                    send(response, 503, {
+                        error: "Unable to start chat authorization."
+                    });
+                }
+
                 return;
             }
 
@@ -435,6 +758,35 @@ export async function startOwnerHttpServer(
                     error: "Channel is not registered."
                 });
                 return;
+            }
+
+            if (body.isPublic) {
+                if (!options.getChatAuthorizationStatus) {
+                    send(response, 503, {
+                        error: "Chat authorization status is unavailable."
+                    });
+                    return;
+                }
+
+                let status: OwnerChatAuthorizationStatus;
+                try {
+                    status =
+                        await options.getChatAuthorizationStatus(
+                            identity.twitchUserId
+                        );
+                } catch {
+                    send(response, 503, {
+                        error: "Chat authorization status is unavailable."
+                    });
+                    return;
+                }
+
+                if (!status.authorized) {
+                    send(response, 409, {
+                        error: "A valid Twitch chat authorization is required."
+                    });
+                    return;
+                }
             }
 
             try {
@@ -481,9 +833,16 @@ export async function startOwnerHttpServer(
         throw new Error("Unable to determine owner HTTP port.");
     }
 
+    const bindingCleanupTimer = setInterval(
+        prunePendingBindings,
+        60_000
+    );
+    bindingCleanupTimer.unref();
+
     return {
         port: (address as AddressInfo).port,
         async close(): Promise<void> {
+            clearInterval(bindingCleanupTimer);
             if (!server.listening) return;
 
             await new Promise<void>((resolve, reject) => {

@@ -1,6 +1,6 @@
 # HKC StreamConnect - Third-Party Notices
 
-Release: 0.1.0-beta.1
+Release: 0.1.0-beta.2
 
 Copyright (c) 2026 Justin Barth applies to the
 proprietary HKC StreamConnect components.

@@ -148,6 +148,7 @@ async function run() {
     const notifications = [];
     const revocations = [];
     const errors = [];
+    const connectionStates = [];
 
     const client = new EventSubClient({
         url: main.url,
@@ -168,6 +169,10 @@ async function run() {
 
         onRevocation: msg => {
             revocations.push(msg);
+        },
+
+        onConnectionStateChange: connected => {
+            connectionStates.push(connected);
         },
 
         onError: err => {
@@ -204,6 +209,10 @@ async function run() {
                 id: "session-1",
                 reconnect: false
             }
+        );
+        await until(
+            () => connectionStates.includes(true),
+            "connected state"
         );
 
         console.log(
@@ -372,6 +381,11 @@ async function run() {
         other.sockets[0].terminate();
 
         await until(
+            () => connectionStates.at(-1) === false,
+            "disconnected state"
+        );
+
+        await until(
             () => main.sockets.length === 2,
             "automatic reconnect",
             5000
@@ -390,6 +404,10 @@ async function run() {
         await until(
             () => welcomes.length === 3,
             "new welcome"
+        );
+        await until(
+            () => connectionStates.at(-1) === true,
+            "reconnected state"
         );
 
         assert.deepEqual(
@@ -431,6 +449,10 @@ async function run() {
         );
 
         client.stop();
+        await until(
+            () => connectionStates.at(-1) === false,
+            "stopped state"
+        );
 
         const count =
             main.sockets.length;

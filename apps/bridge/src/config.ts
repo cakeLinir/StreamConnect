@@ -6,6 +6,7 @@ export interface OAuthRuntimeConfig {
     clientId?: string;
     clientSecret?: string;
     redirectUri?: string;
+    successRedirectUri?: string;
     scopes: string[];
     encryptionKey?: string;
     tokenFile?: string;
@@ -89,7 +90,7 @@ export function loadBridgeConfig():
     );
 
     const callbackPath =
-        "/auth/twitch/callback";
+        "/bridge/auth/twitch/callback";
 
     const scopes = (
         process.env.TWITCH_OAUTH_SCOPES ??
@@ -130,6 +131,10 @@ export function loadBridgeConfig():
     const redirectUri =
         required("TWITCH_OAUTH_REDIRECT_URI");
 
+    const successRedirectUri =
+        process.env.BRIDGE_OAUTH_SUCCESS_REDIRECT_URI ??
+        new URL("/dashboard", redirectUri).toString();
+
     const encryptionKey =
         required("TWITCH_TOKEN_ENCRYPTION_KEY");
 
@@ -165,6 +170,26 @@ export function loadBridgeConfig():
         );
     }
 
+    const successRedirect = new URL(successRedirectUri);
+    if (
+        (successRedirect.protocol !== "https:" &&
+            !(
+                successRedirect.protocol === "http:" &&
+                ["localhost", "127.0.0.1"].includes(
+                    successRedirect.hostname
+                )
+            )) ||
+        successRedirect.username ||
+        successRedirect.password ||
+        successRedirect.pathname !== "/dashboard" ||
+        successRedirect.search ||
+        successRedirect.hash
+    ) {
+        throw new Error(
+            "BRIDGE_OAUTH_SUCCESS_REDIRECT_URI must be a trusted dashboard URL."
+        );
+    }
+
     if (
         !/^[0-9a-fA-F]{64}$/.test(
             encryptionKey
@@ -187,6 +212,7 @@ export function loadBridgeConfig():
             clientId,
             clientSecret,
             redirectUri,
+            successRedirectUri,
             scopes,
             encryptionKey,
             tokenFile,

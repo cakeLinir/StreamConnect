@@ -21,14 +21,6 @@ const directory = await mkdtemp(
 
 let passed = 0;
 
-const bootstrapEnvName =
-    "STREAMCONNECT_BOOTSTRAP_STREAMER_ID";
-
-const previousBootstrapId =
-    process.env[bootstrapEnvName];
-
-const testBootstrapId = "999999999999";
-
 async function test(name, callback) {
     await callback();
     passed++;
@@ -41,7 +33,7 @@ function config(overrides = {}) {
         clientId: "local-test-client",
         clientSecret: "local-test-secret",
         redirectUri:
-            "http://127.0.0.1:3003/auth/twitch/callback",
+            "https://streamconnect.hundekuchenlive.de/bridge/auth/twitch/callback",
         scopes: ["user:read:chat"],
         encryptionKey:
             randomBytes(32).toString("hex"),
@@ -51,7 +43,7 @@ function config(overrides = {}) {
         ),
         host: "127.0.0.1",
         port: 0,
-        callbackPath: "/auth/twitch/callback",
+        callbackPath: "/bridge/auth/twitch/callback",
         ...overrides
     };
 }
@@ -100,49 +92,41 @@ async function getFreePort() {
 async function assertPortClosed(port) {
     await assert.rejects(
         fetch(
-            `http://127.0.0.1:${port}/auth/twitch/callback`
+            `http://127.0.0.1:${port}/bridge/auth/twitch/callback`
         )
     );
 }
 
 try {
-    delete process.env[bootstrapEnvName];
-
     await test(
-        "Initial OAuth setup requires an explicit bootstrap streamer",
+        "OAuth runtime starts without a static bootstrap streamer ID",
         async () => {
-            const runtimeConfig = config();
-
-            await assert.rejects(
-                startOAuthRuntime(runtimeConfig),
-                /STREAMCONNECT_BOOTSTRAP_STREAMER_ID is required/
+            const runtime = await startOAuthRuntime(
+                config({ port: await getFreePort() })
             );
+            assert.ok(runtime);
 
-            // A rejected startup must release the token store.
-            await assert.rejects(
-                startOAuthRuntime(runtimeConfig),
-                /STREAMCONNECT_BOOTSTRAP_STREAMER_ID is required/
+            const authorization = new URL(
+                runtime.createChatAuthorization("123456789")
             );
+            const secondAuthorization = new URL(
+                runtime.createChatAuthorization("987654321")
+            );
+            assert.equal(
+                authorization.origin,
+                "https://id.twitch.tv"
+            );
+            assert.equal(
+                authorization.pathname,
+                "/oauth2/authorize"
+            );
+            assert.notEqual(
+                authorization.searchParams.get("state"),
+                secondAuthorization.searchParams.get("state")
+            );
+            await runtime.close();
         }
     );
-
-    await test(
-        "Whitespace-only bootstrap streamer is rejected",
-        async () => {
-            process.env[bootstrapEnvName] = "   ";
-
-            try {
-                await assert.rejects(
-                    startOAuthRuntime(config()),
-                    /STREAMCONNECT_BOOTSTRAP_STREAMER_ID is required/
-                );
-            } finally {
-                delete process.env[bootstrapEnvName];
-            }
-        }
-    );
-
-    process.env[bootstrapEnvName] = testBootstrapId;
 
     await test(
         "Disabled OAuth runtime does not start",
@@ -184,6 +168,10 @@ try {
                 );
 
                 assert.equal(response.status, 404);
+                const bootstrap = await fetch(
+                    `http://127.0.0.1:${port}/auth/twitch/start?key=secret`
+                );
+                assert.equal(bootstrap.status, 404);
             } finally {
                 await runtime.close();
             }
@@ -205,7 +193,7 @@ try {
 
             try {
                 const response = await fetch(
-                    `http://127.0.0.1:${port}/auth/twitch/callback`
+                    `http://127.0.0.1:${port}/bridge/auth/twitch/callback`
                 );
 
                 assert.equal(response.status, 400);
@@ -306,18 +294,12 @@ try {
         }
     );
 
-    assert.equal(passed, 9);
+    assert.equal(passed, 8);
 
     console.log(
-        `\nHKC OAuth lifecycle tests: ${passed}/9 PASS`
+        `\nHKC OAuth lifecycle tests: ${passed} PASS`
     );
 } finally {
-    if (previousBootstrapId === undefined) {
-        delete process.env[bootstrapEnvName];
-    } else {
-        process.env[bootstrapEnvName] = previousBootstrapId;
-    }
-
     await rm(directory, {
         recursive: true,
         force: true

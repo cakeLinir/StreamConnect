@@ -2,7 +2,7 @@
 
 **Status: ENTWURF - NICHT ZUR KOMMERZIELLEN VERWENDUNG FREIGEGEBEN**
 
-Version: 0.1.0-beta.1
+Version: 0.1.0-beta.2
 Rechteinhaber: Justin Barth
 
 Dieses Dokument beschreibt die vorgesehene kommerzielle

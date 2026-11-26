@@ -24,7 +24,12 @@ import {
 import type {
     closeGatewayClient,
     sendChatMessage,
-    registerChannel
+    registerChannel,
+    setChatAuthorizationHandler,
+    setChatConnectionStatusHandler,
+    setChatAuthorizationDisconnectHandler,
+    setChatAuthorizationSnapshotProvider,
+    notifyChatAuthorizationRevoked
 } from "./services/gateway-client.js";
 
 let oauthRuntime: OAuthRuntime | null = null;
@@ -37,6 +42,17 @@ let gatewaySend:
 
 let gatewayRegister:
     typeof registerChannel | null = null;
+
+let gatewaySetChatAuthorizationHandler:
+    typeof setChatAuthorizationHandler | null = null;
+let gatewaySetChatConnectionStatusHandler:
+    typeof setChatConnectionStatusHandler | null = null;
+let gatewaySetChatAuthorizationDisconnectHandler:
+    typeof setChatAuthorizationDisconnectHandler | null = null;
+let gatewaySetChatAuthorizationSnapshotProvider:
+    typeof setChatAuthorizationSnapshotProvider | null = null;
+let gatewayNotifyChatAuthorizationRevoked:
+    typeof notifyChatAuthorizationRevoked | null = null;
 
 type LinkedAccount = {
     streamerId: string;
@@ -58,6 +74,15 @@ function registerLinkedAccount(account: LinkedAccount): void {
         displayName: account.twitchLogin,
         ownerTwitchId: account.twitchUserId
     });
+
+    const manager = subscriptionManager;
+    if (manager) {
+        void manager.onAccountLinked(account.streamerId).catch(() => {
+            console.error(
+                "[Bridge] New Twitch chat subscription could not be registered."
+            );
+        });
+    }
 }
 
 let eventSubClient: EventSubClient | null = null;
@@ -104,6 +129,39 @@ async function main(): Promise<void> {
     gatewayClose = gateway.closeGatewayClient;
     gatewaySend = gateway.sendChatMessage;
     gatewayRegister = gateway.registerChannel;
+    gatewaySetChatAuthorizationHandler =
+        gateway.setChatAuthorizationHandler;
+    gatewaySetChatConnectionStatusHandler =
+        gateway.setChatConnectionStatusHandler;
+    gatewaySetChatAuthorizationDisconnectHandler =
+        gateway.setChatAuthorizationDisconnectHandler;
+    gatewaySetChatAuthorizationSnapshotProvider =
+        gateway.setChatAuthorizationSnapshotProvider;
+    gatewayNotifyChatAuthorizationRevoked =
+        gateway.notifyChatAuthorizationRevoked;
+    gatewaySetChatAuthorizationHandler(async twitchUserId => {
+        if (!oauthRuntime) {
+            throw new Error("OAuth runtime unavailable.");
+        }
+        return oauthRuntime.createChatAuthorization(twitchUserId);
+    });
+    gatewaySetChatConnectionStatusHandler(twitchUserId => {
+        if (!subscriptionManager) {
+            throw new Error("Chat status is unavailable.");
+        }
+        return subscriptionManager.getChatStatus(
+            twitchUserId,
+            eventSubClient?.isConnected() ?? false
+        );
+    });
+    gatewaySetChatAuthorizationDisconnectHandler(async twitchUserId => {
+        if (!subscriptionManager) {
+            throw new Error("Chat disconnection is unavailable.");
+        }
+        await subscriptionManager.disconnectChatAuthorization(
+            twitchUserId
+        );
+    });
 
     if (oauthRuntime) {
         for (const streamerId of oauthRuntime.tokens.listStreamerIds()) {
@@ -143,6 +201,9 @@ async function main(): Promise<void> {
             });
 
         const manager = subscriptionManager;
+        gatewaySetChatAuthorizationSnapshotProvider(
+            () => manager.getAuthorizedTwitchUserIds()
+        );
 
         eventSubClient = new EventSubClient({
             async onWelcome(
@@ -168,6 +229,12 @@ async function main(): Promise<void> {
 
             async onNotification(notification) {
                 if (shuttingDown) {
+                    return;
+                }
+
+                if (!manager.isSubscriptionActive(
+                    notification.payload.subscription.id
+                )) {
                     return;
                 }
 
@@ -199,12 +266,22 @@ async function main(): Promise<void> {
                 );
             },
 
-            onRevocation(message) {
+            async onRevocation(message) {
                 console.warn(
                     "[Bridge] Twitch subscription revoked:",
                     message.payload.subscription.id,
                     message.payload.subscription.status
                 );
+                const revokedTwitchUserId =
+                    await manager.handleRevocation(
+                    message.payload.subscription.id,
+                    message.payload.subscription.status
+                );
+                if (revokedTwitchUserId) {
+                    gatewayNotifyChatAuthorizationRevoked?.(
+                        revokedTwitchUserId
+                    );
+                }
             },
 
             onError(error) {
@@ -296,6 +373,15 @@ async function shutdownInternal(
 
     gatewaySend = null;
     gatewayRegister = null;
+    gatewaySetChatAuthorizationHandler?.(null);
+    gatewaySetChatAuthorizationHandler = null;
+    gatewaySetChatConnectionStatusHandler?.(null);
+    gatewaySetChatConnectionStatusHandler = null;
+    gatewaySetChatAuthorizationDisconnectHandler?.(null);
+    gatewaySetChatAuthorizationDisconnectHandler = null;
+    gatewaySetChatAuthorizationSnapshotProvider?.(null);
+    gatewaySetChatAuthorizationSnapshotProvider = null;
+    gatewayNotifyChatAuthorizationRevoked = null;
     linkedBeforeGateway.length = 0;
 
     try {

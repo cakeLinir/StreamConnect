@@ -30,7 +30,7 @@ function startState(response) {
     return location.searchParams.get("state");
 }
 
-async function withServer(callback) {
+async function withServer(callback, options = {}) {
     const directory = mkdtempSync(
         join(tmpdir(), "hkc-owner-http-")
     );
@@ -39,12 +39,14 @@ async function withServer(callback) {
         join(directory, "gateway.sqlite")
     );
 
-    registry.register(
-        OWNER_ID,
-        "hundekuchenlive",
-        "Hundekuchenlive",
-        OWNER_ID
-    );
+    if (options.registerOwner !== false) {
+        registry.register(
+            OWNER_ID,
+            "hundekuchenlive",
+            "Hundekuchenlive",
+            OWNER_ID
+        );
+    }
 
     registry.register(
         OTHER_ID,
@@ -63,6 +65,12 @@ async function withServer(callback) {
         states: new OwnerOAuthStateStore(),
         sessions,
         registry,
+        requestChatAuthorization:
+            options.requestChatAuthorization,
+        getChatAuthorizationStatus:
+            options.getChatAuthorizationStatus,
+        disconnectChatAuthorization:
+            options.disconnectChatAuthorization,
         oauth: {
             authorizationUrl(state) {
                 const url = new URL(
@@ -118,7 +126,7 @@ async function login(request) {
     const state = startState(start);
     const binding = getCookie(
         start,
-        "__Host-hkc_oauth"
+        `__Host-hkc_oauth_${state}`
     );
 
     const callback = await request(
@@ -167,6 +175,185 @@ test("OAuth login creates an authenticated owner session", async () => {
             OWNER_ID
         );
         assert.equal(body.channel.isPublic, false);
+        assert.deepEqual(body.chatAuthorization, {
+            authorized: null,
+            eventSubConnected: null
+        });
+    });
+});
+
+test("Portal landing and dashboard use no-store security headers", async () => {
+    await withServer(async ({ request }) => {
+        const landing = await request("/");
+        assert.equal(landing.status, 200);
+        assert.match(
+            landing.headers.get("content-type"),
+            /text\/html/
+        );
+        assert.equal(landing.headers.get("cache-control"), "no-store");
+        assert.match(
+            landing.headers.get("content-security-policy"),
+            /script-src 'self'/
+        );
+        assert.match(
+            landing.headers.get("content-security-policy"),
+            /frame-ancestors 'none'/
+        );
+        assert.match(await landing.text(), /HKC StreamConnect/);
+
+        const css = await request("/assets/portal.css");
+        assert.equal(css.headers.get("cache-control"), "no-store");
+        assert.match(await css.text(), /@media\(max-width:560px\)/);
+
+        const js = await request("/assets/portal.js");
+        const script = await js.text();
+        assert.match(script, /textContent/);
+        assert.doesNotMatch(script, /\.innerHTML/);
+        assert.match(script, /\(!isPublic && authorized !== true\)/);
+
+        const dashboard = await request("/dashboard");
+        assert.equal(dashboard.status, 302);
+        assert.equal(dashboard.headers.get("location"), "/");
+    });
+});
+
+test("Valid owner session is redirected from landing to dashboard", async () => {
+    await withServer(async ({ request }) => {
+        const session = await login(request);
+        const response = await request("/", {
+            headers: { Cookie: session }
+        });
+        assert.equal(response.status, 302);
+        assert.equal(response.headers.get("location"), "/dashboard");
+
+        const dashboard = await request("/dashboard", {
+            headers: { Cookie: session }
+        });
+        assert.equal(dashboard.status, 200);
+        assert.match(await dashboard.text(), /CREATOR-DASHBOARD/);
+    });
+});
+
+test("OAuth login registers a missing channel privately", async () => {
+    await withServer(async ({ request, registry }) => {
+        assert.equal(registry.get(OWNER_ID), null);
+        const session = await login(request);
+
+        assert.equal(registry.get(OWNER_ID).isPublic, false);
+        const response = await request("/api/owner/me", {
+            headers: { Cookie: session }
+        });
+        assert.equal((await response.json()).channel.channelId, OWNER_ID);
+    }, { registerOwner: false });
+});
+
+test("Reauthentication preserves existing channel publication", async () => {
+    await withServer(async ({ request, registry }) => {
+        registry.setPublic(OWNER_ID, OWNER_ID, true);
+        await login(request);
+        assert.equal(registry.isPublic(OWNER_ID), true);
+    });
+});
+
+test("Parallel OAuth tabs retain independent browser bindings", async () => {
+    await withServer(async ({ request }) => {
+        const first = await request("/auth/twitch/start");
+        const firstState = startState(first);
+        const firstBinding = getCookie(
+            first,
+            `__Host-hkc_oauth_${firstState}`
+        );
+        const second = await request("/auth/twitch/start");
+        const secondState = startState(second);
+        const secondBinding = getCookie(
+            second,
+            `__Host-hkc_oauth_${secondState}`
+        );
+
+        for (const [state, binding] of [
+            [firstState, firstBinding],
+            [secondState, secondBinding]
+        ]) {
+            const callback = await request(
+                `/auth/twitch/callback?state=${state}&code=valid-code`,
+                { headers: { Cookie: binding } }
+            );
+            assert.equal(callback.status, 302);
+        }
+    });
+});
+
+test("Chat authorization is bound to the authenticated owner session", async () => {
+    const requestedIds = [];
+    await withServer(async ({ request }) => {
+        const session = await login(request);
+        const override = await request(
+            "/api/owner/chat-authorization",
+            {
+                method: "POST",
+                headers: actionHeaders(session),
+                body: JSON.stringify({
+                    twitchUserId: OTHER_ID
+                })
+            }
+        );
+        assert.equal(override.status, 400);
+
+        const response = await request(
+            "/api/owner/chat-authorization",
+            {
+                method: "POST",
+                headers: actionHeaders(session),
+                body: "{}"
+            }
+        );
+        assert.equal(response.status, 200);
+        assert.equal(
+            (await response.json()).authorizationUrl,
+            "https://id.twitch.tv/oauth2/authorize?state=verified"
+        );
+        assert.deepEqual(requestedIds, [OWNER_ID]);
+    }, {
+        requestChatAuthorization: async twitchUserId => {
+            requestedIds.push(twitchUserId);
+            return "https://id.twitch.tv/oauth2/authorize?state=verified";
+        }
+    });
+
+    test("Owner can disconnect only their own Twitch chat authorization", async () => {
+        const disconnectedIds = [];
+        await withServer(async ({ request, registry, changes }) => {
+            registry.setPublic(OWNER_ID, OWNER_ID, true);
+            const session = await login(request);
+            const response = await request(
+                "/api/owner/chat-authorization/disconnect",
+                {
+                    method: "POST",
+                    headers: actionHeaders(session),
+                    body: "{}"
+                }
+            );
+            assert.equal(response.status, 200);
+            assert.deepEqual(await response.json(), { disconnected: true });
+            assert.deepEqual(disconnectedIds, [OWNER_ID]);
+            assert.equal(registry.isPublic(OWNER_ID), false);
+            assert.deepEqual(changes, [OWNER_ID]);
+
+            const override = await request(
+                "/api/owner/chat-authorization/disconnect",
+                {
+                    method: "POST",
+                    headers: actionHeaders(session),
+                    body: JSON.stringify({ twitchUserId: OTHER_ID })
+                }
+            );
+            assert.equal(override.status, 400);
+            assert.deepEqual(disconnectedIds, [OWNER_ID]);
+        }, {
+            disconnectChatAuthorization: async twitchUserId => {
+                disconnectedIds.push(twitchUserId);
+            }
+        });
     });
 });
 
@@ -176,9 +363,10 @@ test("A different browser cannot complete OAuth", async () => {
         const second = await request("/auth/twitch/start");
 
         const firstState = startState(first);
+        const secondState = startState(second);
         const secondCookie = getCookie(
             second,
-            "__Host-hkc_oauth"
+            `__Host-hkc_oauth_${secondState}`
         );
 
         const callback = await request(
@@ -206,7 +394,7 @@ test("OAuth state cannot be reused", async () => {
         const state = startState(start);
         const binding = getCookie(
             start,
-            "__Host-hkc_oauth"
+            `__Host-hkc_oauth_${state}`
         );
 
         const path =
@@ -321,6 +509,90 @@ test("Owner can publish and revoke own channel", async () => {
             OWNER_ID,
             OWNER_ID
         ]);
+    }, {
+        getChatAuthorizationStatus: async () => ({
+            authorized: true,
+            eventSubConnected: true
+        })
+    });
+});
+
+test("Publication requires a server-confirmed chat authorization", async () => {
+    await withServer(async ({ request, registry }) => {
+        const session = await login(request);
+        const response = await request(
+            "/api/owner/channel/publication",
+            {
+                method: "POST",
+                headers: actionHeaders(session),
+                body: JSON.stringify({ isPublic: true })
+            }
+        );
+        assert.equal(response.status, 409);
+        assert.equal(registry.isPublic(OWNER_ID), false);
+    }, {
+        getChatAuthorizationStatus: async () => ({
+            authorized: false,
+            eventSubConnected: false
+        })
+    });
+});
+
+test("Owner can make an already-public channel private when Bridge status is unavailable", async () => {
+    await withServer(async ({ request, registry }) => {
+        registry.setPublic(OWNER_ID, OWNER_ID, true);
+        const session = await login(request);
+
+        const status = await request("/api/owner/me", {
+            headers: { Cookie: session }
+        });
+        assert.equal(
+            (await status.json()).chatAuthorization.authorized,
+            null
+        );
+        assert.equal(registry.isPublic(OWNER_ID), true);
+
+        const response = await request(
+            "/api/owner/channel/publication",
+            {
+                method: "POST",
+                headers: actionHeaders(session),
+                body: JSON.stringify({ isPublic: false })
+            }
+        );
+        assert.equal(response.status, 200);
+        assert.equal(registry.isPublic(OWNER_ID), false);
+    }, {
+        getChatAuthorizationStatus: async () => {
+            throw new Error("Bridge disconnected.");
+        }
+    });
+});
+
+test("Owner status is server-derived and revoked authorization unpublishes channel", async () => {
+    await withServer(async ({ request, registry, changes }) => {
+        registry.setPublic(OWNER_ID, OWNER_ID, true);
+        const session = await login(request);
+        const response = await request("/api/owner/me", {
+            headers: { Cookie: session }
+        });
+        assert.equal(response.status, 200);
+        const body = await response.json();
+        assert.deepEqual(body.chatAuthorization, {
+            authorized: false,
+            eventSubConnected: false
+        });
+        assert.equal(body.channel.isPublic, false);
+        assert.equal(registry.isPublic(OWNER_ID), false);
+        assert.deepEqual(changes, [OWNER_ID]);
+    }, {
+        getChatAuthorizationStatus: async twitchUserId => {
+            assert.equal(twitchUserId, OWNER_ID);
+            return {
+                authorized: false,
+                eventSubConnected: false
+            };
+        }
     });
 });
 
@@ -343,6 +615,11 @@ test("Owner cannot select another channel through request body", async () => {
         assert.equal(response.status, 200);
         assert.equal(registry.isPublic(OWNER_ID), true);
         assert.equal(registry.isPublic(OTHER_ID), false);
+    }, {
+        getChatAuthorizationStatus: async () => ({
+            authorized: true,
+            eventSubConnected: true
+        })
     });
 });
 

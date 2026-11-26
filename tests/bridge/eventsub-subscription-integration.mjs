@@ -93,6 +93,7 @@ async function fixture(records = []) {
         requests: [],
         refreshes: [],
         validations: [],
+        revocations: [],
         errors: []
     };
 
@@ -121,6 +122,10 @@ async function fixture(records = []) {
                 scopes: ["user:read:chat"],
                 expiresIn: 3600
             };
+        },
+
+        async revokeToken(accessToken) {
+            calls.revocations.push(accessToken);
         }
     };
 
@@ -425,6 +430,56 @@ test("07: Duplicate registration is avoided", async () => {
     }
 });
 
+test("Disconnect revokes Twitch token and removes active subscription", async () => {
+    const alice = tokenRecord("alice");
+    alice.twitchUserId = "1122334455";
+    const f = await fixture([
+        alice
+    ]);
+
+    try {
+        f.setFetchHandler(async (_url, options) => {
+            if (options.method === "DELETE") {
+                return new Response(null, { status: 204 });
+            }
+            return successResponse("sub-disconnect");
+        });
+
+        await f.manager.onSessionWelcome(
+            "session-disconnect",
+            false
+        );
+        assert.deepEqual(
+            f.manager.getChatStatus("1122334455", true),
+            { authorized: true, eventSubConnected: true }
+        );
+        assert.equal(
+            f.manager.isSubscriptionActive("sub-disconnect"),
+            true
+        );
+
+        await f.manager.disconnectChatAuthorization("1122334455");
+
+        assert.equal(f.tokens.get("alice"), null);
+        assert.deepEqual(
+            f.manager.getChatStatus("1122334455", true),
+            { authorized: false, eventSubConnected: false }
+        );
+        assert.equal(
+            f.manager.isSubscriptionActive("sub-disconnect"),
+            false
+        );
+        assert.deepEqual(f.calls.revocations, ["access-alice"]);
+        assert.equal(f.calls.requests[1].options.method, "DELETE");
+        assert.equal(
+            new URL(f.calls.requests[1].url).searchParams.get("id"),
+            "sub-disconnect"
+        );
+    } finally {
+        await f.cleanup();
+    }
+});
+
 test("08: Shutdown rejects new registrations", async () => {
     const f = await fixture([
         tokenRecord("alice")
@@ -442,6 +497,55 @@ test("08: Shutdown rejects new registrations", async () => {
         );
 
         assert.equal(f.calls.requests.length, 0);
+    } finally {
+        await f.cleanup();
+    }
+});
+
+test("09: Newly authorized streamer subscribes without a restart", async () => {
+    const f = await fixture([
+        tokenRecord("alice")
+    ]);
+
+    try {
+        f.setFetchHandler(async (_url, options) => {
+            const body = JSON.parse(options.body);
+            return successResponse(
+                body.condition.broadcaster_user_id === "twitch-bob"
+                    ? "sub-bob"
+                    : "sub-alice"
+            );
+        });
+
+        await f.manager.onSessionWelcome("session-dynamic", false);
+        await f.tokens.save(tokenRecord("bob"));
+        await f.manager.onAccountLinked("bob");
+
+        assert.equal(f.calls.requests.length, 2);
+        assert.ok(
+            f.manager.getRegistrations().some(
+                registration =>
+                    registration.streamerId === "bob" &&
+                    registration.sessionId === "session-dynamic"
+            )
+        );
+
+        const revokedUserId = await f.manager.handleRevocation(
+            "sub-bob",
+            "authorization_revoked"
+        );
+        assert.equal(revokedUserId, "twitch-bob");
+        assert.equal(f.tokens.get("bob"), null);
+        assert.deepEqual(
+            f.manager.getChatStatus("twitch-bob", true),
+            { authorized: false, eventSubConnected: false }
+        );
+        assert.equal(
+            f.manager.getRegistrations().some(
+                registration => registration.streamerId === "bob"
+            ),
+            false
+        );
     } finally {
         await f.cleanup();
     }

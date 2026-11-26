@@ -24,6 +24,7 @@ test("OAuth state expires", async () => {
 
     await new Promise(resolve => setTimeout(resolve, 20));
 
+    assert.equal(store.cleanup(), 1);
     assert.equal(store.consume(state), null);
 });
 
