@@ -26,11 +26,20 @@ sowie Neustart-Persistenz.
 
 Diese Abnahme ersetzt keine Produktivabnahme auf VPS und Domain.
 
-## Produktion
+## Monitoring
 
-Die produktive Domain, Caddy-Konfiguration, Twitch-Anwendungen, Datenbank,
-Token-Datei und Verschlüsselungsschlüssel sind vor Auslieferung separat zu
-prüfen. Kein produktives Deployment wurde durchgeführt.
+Beim produktiven Monitoring wurde 1 UNKNOWN neben 17 HEALTHY gemeldet. Die
+automatisierte EventSub-Health-Schnittstelle fehlt; der UNKNOWN-Status bedeutet
+daher fehlende Health-Messung, nicht einen bestätigten EventSub-Ausfall. Es
+wurden keine Fehler gemeldet. SQLite-Integrität war OK; es wurden 0
+Fremdschlüsselverletzungen festgestellt.
+
+## Produktionsabnahme
+
+Das produktive Deployment und die Abnahme wurden am 26.11.2026 mit 12/12
+bestätigt. Die Geräteidentität wurde nach dem Deployment erfolgreich
+wiederhergestellt. Nachrichten eines zweiten Twitch-Nutzers wurden erfolgreich
+empfangen. Diese Ergebnisse sind nutzerbestätigt.
 
 ## Kompatibilität
 

@@ -2,7 +2,9 @@
 
 ## Version 0.1.0-beta.2
 
-Status: Freigegebene lokale Live-Twitch-Abnahme, produktives Deployment noch nicht durchgeführt.
+Status: Lokale und produktive Abnahme am 26.11.2026 abgeschlossen.
+Der produktiv deployte Anwendungscode ist Commit
+`a317bef403cb8d800a3743917190c09a98de9484`.
 
 ## Release-Inhalt
 
@@ -41,8 +43,23 @@ Bestätigte Ergebnisse:
 - Nachrichten eines zweiten Twitch-Nutzers: PASS.
 - Persistenz nach Gateway- und Bridge-Neustart: PASS.
 
-Diese Abnahme ist eine reale lokale Nutzerabnahme. Sie ist keine Freigabe für
-ein produktives Deployment und ersetzt keine VPS-, Caddy- oder Produktionsprüfungen.
+Diese 11/11-Ergebnisse sind eine reale, nutzerbestätigte lokale Abnahme.
+
+## Produktive Abnahme
+
+Die produktive Abnahme am 26.11.2026 wurde mit 12/12 bestätigt. Nach dem
+Deployment auf Basis des oben genannten Commits wurde die Geräteidentität
+erfolgreich wiederhergestellt. Nachrichten eines zweiten Twitch-Nutzers wurden
+erfolgreich empfangen.
+
+Monitoring nach dem Deployment: 17 HEALTHY, 1 UNKNOWN, keine gemeldeten Fehler,
+SQLite-Integrität OK und 0 Fremdschlüsselverletzungen. Der einzelne UNKNOWN-
+Status ergibt sich aus der fehlenden automatisierten EventSub-Health-Schnittstelle.
+Diese Deployment- und Monitoring-Ergebnisse sind nutzerbestätigt und wurden in
+diesem Dokumentationsschritt nicht erneut auf der Produktivumgebung geprüft.
+
+Der produktive Prozessmanager ist Windows Task Scheduler mit der Aufgabe
+`HKC-StreamConnect` und `deploy/supervisor.ps1`.
 
 ## Kompatibilität
 

@@ -2,12 +2,15 @@
 
 Release: 0.1.0-beta.2
 
-Status: Deployment-Vorbereitung. Kein produktives Deployment und keine VPS-Änderung wurden durchgeführt.
+Status: Produktives Deployment am 26.11.2026 abgeschlossen und abgenommen.
+Der produktiv deployte Anwendungscode entspricht Commit
+`a317bef403cb8d800a3743917190c09a98de9484`.
 
 ## Voraussetzungen
 
 - Windows-Server mit Node.js `>=24 <25` und npm `>=11`.
-- PM2.
+- Windows Task Scheduler mit der Aufgabe `HKC-StreamConnect`.
+- Produktionsaufsicht durch `deploy/supervisor.ps1`.
 - Caddy mit gültigem HTTPS-Zertifikat.
 - Bestehende oder neu freigegebene, aber unveränderte produktive Twitch-Anwendungen.
 - Persistenter Datenbankpfad.
@@ -25,9 +28,13 @@ Anwendungsverzeichnisses an:
 Die Vorlagen sind [gateway.env.example](../../../deploy/gateway.env.example)
 und [bridge.env.example](../../../deploy/bridge.env.example).
 
-Die PM2-Konfiguration in
-[ecosystem.config.cjs](../../../deploy/ecosystem.config.cjs) startet Gateway
-vor Bridge, verwendet jedoch keine automatische Datenbank- oder Secret-Migration.
+Die produktiven Prozesse werden durch die Windows-Aufgabe `HKC-StreamConnect`
+und `deploy/supervisor.ps1` verwaltet. PM2 ist kein produktiver Prozessmanager.
+`deploy/ecosystem.config.cjs` ist nicht Teil des produktiven Startpfads.
+Der Supervisor ist in diesem Repository-Arbeitsstand nicht vorhanden; für
+Wartung oder Wiederherstellung muss die tatsächlich produktiv verwendete
+Supervisor-Datei aus der gesicherten Produktionskonfiguration bereitgestellt
+werden. Sie wurde für diesen Auftrag weder vom VPS abgerufen noch verändert.
 
 ## Erforderliche Gateway-Umgebungsvariablen
 
@@ -124,35 +131,58 @@ sichern:
 2. Verschlüsselte Twitch-Token-Datei.
 3. Gateway- und Bridge-Environment-Dateien.
 4. Aktive Caddy-Konfiguration.
-5. Aktuelle PM2-Konfiguration.
+5. Aufgabendefinition `HKC-StreamConnect` und produktiv verwendetes
+   `deploy/supervisor.ps1`.
 
 Nicht als alleinige Kopie ausreichend: eine live kopierte SQLite-Hauptdatei;
 dabei können WAL-Inhalte fehlen. Kopiere im Offline-Zustand oder nutze die
 SQLite-Backupfunktion.
 
-## Deploy-Reihenfolge
+## Deployment und produktive Abnahme
 
-1. Services stoppen und Backups verifizieren.
+Das produktive Deployment des oben genannten Commits wurde am 26.11.2026
+durchgeführt. Danach wurde die Geräteidentität erfolgreich wiederhergestellt.
+Der Nachrichtenempfang mit Nachrichten eines zweiten Twitch-Nutzers wurde
+ebenfalls erfolgreich bestätigt.
+
+Produktive Monitoring-Ergebnisse:
+
+- 17 HEALTHY.
+- 1 UNKNOWN, da eine automatisierte EventSub-Health-Schnittstelle fehlt.
+- Keine gemeldeten Fehler.
+- SQLite-Integritätsprüfung: OK.
+- SQLite-Fremdschlüsselverletzungen: 0.
+
+Die `UNKNOWN`-Meldung ist eine fehlende automatisierte Health-Abdeckung und
+kein bestätigter EventSub-Ausfall. Die Monitoring-Angaben und Abnahmen sind
+nutzerrückgemeldet; sie wurden während dieses Dokumentationscommits nicht erneut
+auf dem VPS ausgeführt.
+
+### Ablauf für ein künftiges Deployment
+
+1. Services über den Task Scheduler/Supervisor stoppen und Backups verifizieren.
 2. Anwendungscode extrahieren.
 3. Dependencies mit `npm.cmd ci --omit=dev --ignore-scripts --no-audit --no-fund` installieren.
 4. Production-Environment-Dateien prüfen, keine lokalen Werte übernehmen.
 5. Caddy-Route-Abschnitte prüfen und neu laden.
-6. Gateway starten.
-7. Bridge starten.
-8. HTTPS, Owner-Login, Bridge-OAuth, Geräteauthentifizierung und einen konkreten
+6. Die Aufgabe `HKC-StreamConnect` starten bzw. kontrolliert neu starten.
+7. HTTPS, Owner-Login, Bridge-OAuth, Geräteauthentifizierung und einen konkreten
    Twitch-Nachrichtenempfang prüfen.
 
 ## Rollback
 
-1. Gateway und Bridge stoppen.
-2. Beta.2-Prozess- und Caddy-Konfiguration deaktivieren bzw. vorherige Caddy-Datei
+1. Die Aufgabe `HKC-StreamConnect` kontrolliert stoppen; sicherstellen, dass
+   Gateway und Bridge nicht weiterlaufen.
+2. Vorherigen Anwendungscode und die vorherige Caddy-Konfiguration
    wiederherstellen.
 3. Vorherige Anwendungsversion einsetzen.
 4. Gesicherte Produktivdatenbank offline zurückspielen.
 5. Gesicherte verschlüsselte Token-Datei und den dazugehörigen ursprünglichen
    Verschlüsselungsschlüssel wiederherstellen.
-6. Vorherige Environment-Dateien und PM2-Konfiguration wiederherstellen.
-7. Gateway vor Bridge starten.
+6. Vorherige Environment-Dateien, Task-Scheduler-Aufgabe und Supervisor-Version
+   wiederherstellen.
+7. Die Aufgabe `HKC-StreamConnect` starten und den Supervisor Gateway vor Bridge
+   starten lassen.
 8. Datenbankintegrität, Token-Lesbarkeit und öffentliche Erreichbarkeit prüfen.
 
 Keine gemischten Datenstände aus Beta.2-Datenbank, alten Tokens und einer
