@@ -468,8 +468,81 @@ async function run() {
             "PASS: Stop cancels reconnect attempts"
         );
 
+        const rateLimitServer = await makeServer();
+        const rateLimitErrors = [];
+        const rateLimitStates = [];
+        let rateLimitWelcomes = 0;
+        const retryStartedAt = Date.now();
+        const rateLimitClient = new EventSubClient({
+            url: rateLimitServer.url,
+            onWelcome() {
+                rateLimitWelcomes++;
+                if (rateLimitWelcomes === 1) {
+                    const error = new Error(
+                        "Twitch rate limit reached."
+                    );
+                    error.retryAfterMs = 1500;
+                    throw error;
+                }
+            },
+            onNotification() {},
+            onRevocation() {},
+            onStateChange: state => {
+                rateLimitStates.push(state);
+            },
+            onError: error => {
+                rateLimitErrors.push(error.message);
+            }
+        });
+
+        try {
+            rateLimitClient.start();
+            await until(
+                () => rateLimitServer.sockets.length === 1,
+                "rate-limited initial connection"
+            );
+            send(
+                rateLimitServer.sockets[0],
+                "session_welcome",
+                { session: session("rate-limit-1") }
+            );
+            await until(
+                () =>
+                    rateLimitServer.sockets[0].readyState !== 1,
+                "rate-limited socket closes"
+            );
+            await until(
+                () => rateLimitServer.sockets.length === 2,
+                "retry after Twitch rate-limit reset",
+                4000
+            );
+
+            assert.ok(Date.now() - retryStartedAt >= 1400);
+            send(
+                rateLimitServer.sockets[1],
+                "session_welcome",
+                { session: session("rate-limit-2") }
+            );
+            await until(
+                () => rateLimitStates.includes("connected"),
+                "connection recovers after rate-limit wait"
+            );
+            assert.equal(rateLimitWelcomes, 2);
+            assert.ok(
+                rateLimitErrors.includes(
+                    "Twitch rate limit reached."
+                )
+            );
+            console.log(
+                "PASS: HTTP 429 retry honors rate-limit reset and backoff"
+            );
+        } finally {
+            rateLimitClient.stop();
+            await rateLimitServer.close();
+        }
+
         console.log(
-            "\nHKC EventSub session integration: 9/9 PASS"
+            "\nHKC EventSub session integration: 10/10 PASS"
         );
     } finally {
         client.stop();

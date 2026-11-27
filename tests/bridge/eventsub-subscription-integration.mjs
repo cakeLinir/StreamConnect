@@ -143,11 +143,8 @@ async function fixture(records = []) {
             return fetchHandler(url, options);
         },
 
-        onError(streamerId, error) {
-            calls.errors.push({
-                streamerId,
-                message: error.message
-            });
+        onError(failure) {
+            calls.errors.push(failure);
         }
     });
 
@@ -300,7 +297,7 @@ test("03: HTTP failures are rejected", async () => {
     }
 });
 
-test("04: Multiple streamers, isolated failure", async () => {
+test("04: Accounts register against their own sessions", async () => {
     const f = await fixture([
         tokenRecord("alice"),
         tokenRecord("bob")
@@ -322,16 +319,34 @@ test("04: Multiple streamers, isolated failure", async () => {
             return successResponse("sub-alice");
         });
 
-        const result = await f.manager.registerAll(
-            "session-multiple"
+        await f.manager.onSessionWelcome(
+            "alice",
+            "session-alice",
+            false
+        );
+        await assert.rejects(
+            f.manager.onSessionWelcome(
+                "bob",
+                "session-bob",
+                false
+            ),
+            /HTTP 403/
         );
 
-        assert.equal(result.successful.length, 1);
-        assert.deepEqual(result.failed, ["bob"]);
-
         assert.equal(
-            result.successful[0].streamerId,
-            "alice"
+            f.manager.getRegistrations()[0].sessionId,
+            "session-alice"
+        );
+        assert.equal(
+            f.manager.getChatStatus(
+                "twitch-alice",
+                true
+            ).eventSubConnected,
+            true
+        );
+        assert.deepEqual(
+            f.calls.errors.map(failure => failure.streamerId),
+            ["bob"]
         );
     } finally {
         await f.cleanup();
@@ -344,12 +359,13 @@ test("05: Planned handover retains subscriptions", async () => {
     ]);
 
     try {
-        await f.manager.registerStreamer(
-            "alice",
-            "session-original"
-        );
-
         await f.manager.onSessionWelcome(
+            "alice",
+            "session-original",
+            false
+        );
+        await f.manager.onSessionWelcome(
+            "alice",
             "session-handover",
             true
         );
@@ -382,12 +398,13 @@ test("06: New session recreates subscriptions", async () => {
             return successResponse(`sub-${counter}`);
         });
 
-        await f.manager.registerStreamer(
-            "alice",
-            "session-old"
-        );
-
         await f.manager.onSessionWelcome(
+            "alice",
+            "session-old",
+            false
+        );
+        await f.manager.onSessionWelcome(
+            "alice",
             "session-new",
             false
         );
@@ -446,6 +463,7 @@ test("Disconnect revokes Twitch token and removes active subscription", async ()
         });
 
         await f.manager.onSessionWelcome(
+            "alice",
             "session-disconnect",
             false
         );
@@ -517,24 +535,36 @@ test("09: Newly authorized streamer subscribes without a restart", async () => {
             );
         });
 
-        await f.manager.onSessionWelcome("session-dynamic", false);
+        await f.manager.onSessionWelcome(
+            "alice",
+            "session-alice",
+            false
+        );
         await f.tokens.save(tokenRecord("bob"));
-        await f.manager.onAccountLinked("bob");
+        await f.manager.onSessionWelcome(
+            "bob",
+            "session-bob",
+            false
+        );
 
         assert.equal(f.calls.requests.length, 2);
         assert.ok(
             f.manager.getRegistrations().some(
                 registration =>
                     registration.streamerId === "bob" &&
-                    registration.sessionId === "session-dynamic"
+                    registration.sessionId === "session-bob"
             )
         );
 
         const revokedUserId = await f.manager.handleRevocation(
+            "bob",
             "sub-bob",
             "authorization_revoked"
         );
-        assert.equal(revokedUserId, "twitch-bob");
+        assert.deepEqual(revokedUserId, {
+            twitchUserId: "twitch-bob",
+            authorizationRevoked: true
+        });
         assert.equal(f.tokens.get("bob"), null);
         assert.deepEqual(
             f.manager.getChatStatus("twitch-bob", true),
