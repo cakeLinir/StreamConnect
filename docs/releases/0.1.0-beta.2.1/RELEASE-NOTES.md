@@ -2,8 +2,9 @@
 
 ## Version 0.1.0-beta.2.1
 
-Status: Hotfix implementation and automated regression validation only. No
-production deployment or live Twitch multi-user acceptance has been performed.
+Status: Deployed to production and accepted on 2026-11-27. The annotated
+`v0.1.0-beta.2.1` tag identifies the deployed application commit; this release
+documentation is committed separately.
 
 ## Confirmed architecture cause
 
@@ -81,43 +82,28 @@ connection prevention, token restoration and refresh, per-account revocation
 and disconnect, 429 backoff, and failure isolation. These tests do not replace
 a real Twitch acceptance.
 
-For an isolated local DEV-app acceptance, use the separate database and token
-file, environment-variable list, PowerShell start commands, and two-browser-
-profile authorization procedure in the
-[local live Twitch acceptance instructions](../../../README.md#lokale-live-twitch-abnahme).
-Do not copy production data or credentials. Before any production rollout,
-perform a controlled acceptance with two independently authorized accounts:
+The product owner reports that production deployment completed on 2026-11-27.
+The controlled production multi-account acceptance passed 9/9 checks, and the
+final production checklist passed 23/23 checks. The production monitoring
+summary reports zero non-empty Bridge error-log lines since deployment, zero
+HTTP-400 indicators, zero EventSub-session-conflict indicators, and zero
+subscription-error indicators. The database monitor reported `HEALTHY`.
+Infrastructure monitoring reported 17 `HEALTHY` and one `UNKNOWN`; see
+[known limitations](KNOWN-LIMITATIONS.md).
 
-1. Verify both dashboard rows show chat authorization and EventSub connected.
-2. Verify each account's subscription uses its own token and distinct session.
-3. Send a chat message in each channel and confirm the correct channel identity
-   reaches the client.
-4. Reconnect one account and confirm the other remains connected and continues
-   delivering messages.
-5. Disconnect or revoke one account and confirm only its subscription and
-   connection are removed.
-6. Restart the Bridge and verify both still-authorized token records reconnect
-   without repeating OAuth.
-7. Confirm public/private channel publication state is unchanged.
+Production evidence and the recorded deployment procedure are in
+[acceptance report](ACCEPTANCE-REPORT.md) and
+[deployment and rollback](DEPLOYMENT-AND-ROLLBACK.md). These are operator-
+reported results; this documentation commit does not alter the deployed code.
 
-Do not treat the reported production HTTP 400 as fully diagnosed until a safe,
-structured Bridge log captures Twitch's sanitized response message during the
-live acceptance.
+The precise HTTP 400 response body from the pre-hotfix incidents was not
+retained. The shared-session architecture violation is confirmed by the
+implementation and Twitch's documented per-user-token subscription rule, but
+the historical response cannot be claimed as an exact match to Twitch's
+documented message.
 
 ## Official Twitch references
 
 - [Create EventSub Subscription](https://dev.twitch.tv/docs/api/reference/eventsub/#create-eventsub-subscription)
 - [Handling WebSocket Events — Subscription limits](https://dev.twitch.tv/docs/eventsub/handling-websocket-events/#subscription-limits)
 - [Managing Subscriptions](https://dev.twitch.tv/docs/eventsub/manage-subscriptions/)
-
-
-## Kontrollierte produktive Mehrkonto-Abnahme
-
-Die lokale Live-Twitch-Mehrkonto-Abnahme wurde nicht durchgeführt.
-Die tatsächliche Abnahme erfolgt stattdessen kontrolliert auf dem
-produktiven Backend mit zwei unabhängig autorisierten Twitch-Konten.
-
-Voraussetzungen sind ein verifiziertes aktuelles Rollback-Backup,
-ein erfolgreiches Staging-Build und ein kontrollierter Versionswechsel.
-
-Automatisierte Regressionstests ersetzen diese Live-Abnahme nicht.
