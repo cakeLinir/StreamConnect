@@ -19,6 +19,9 @@ namespace HKC.StreamConnect.Client
         private sealed class PendingChat
         {
             public string ChannelId;
+            public string ChannelName;
+            public string UserLogin;
+            public string UserDisplayName;
             public string Text;
         }
 
@@ -91,6 +94,82 @@ namespace HKC.StreamConnect.Client
         public string SettingsStatus
         {
             get { return _settingsStatus; }
+        }
+
+        public StreamConnectConfig Configuration
+        {
+            get { return _config; }
+        }
+
+        public void UpdateConfiguration(
+            Action<StreamConnectConfig> update)
+        {
+            if (_config == null || update == null)
+                return;
+
+            StreamConnectConfig previous =
+                JsonConvert.DeserializeObject<StreamConnectConfig>(
+                    JsonConvert.SerializeObject(_config)
+                );
+
+            try
+            {
+                update(_config);
+                _config.ValidateClientSettings();
+                _config.Save();
+
+                if (_hud != null)
+                    _hud.ApplyConfiguration(_config);
+
+                _settingsStatus = "Einstellungen gespeichert.";
+            }
+            catch (Exception ex)
+            {
+                _config = previous;
+
+                if (_hud != null)
+                    _hud.ApplyConfiguration(_config);
+
+                _settingsStatus = "Speichern fehlgeschlagen.";
+                QueueLog(
+                    "Client settings save failed: " +
+                    ex.GetType().Name
+                );
+            }
+        }
+
+        public void RestoreHudDefaults()
+        {
+            UpdateConfiguration(
+                config => config.RestoreHudDefaults()
+            );
+        }
+
+        public void RestoreFilterDefaults()
+        {
+            UpdateConfiguration(
+                config => config.RestoreFilterDefaults()
+            );
+        }
+
+        public void FlushSettings()
+        {
+            if (_config == null)
+                return;
+
+            try
+            {
+                _config.Save();
+                _settingsStatus = "Einstellungen gespeichert.";
+            }
+            catch (Exception ex)
+            {
+                _settingsStatus = "Speichern fehlgeschlagen.";
+                Debug.LogError(
+                    "[HKC StreamConnect] Settings flush failed: " +
+                    ex.GetType().Name
+                );
+            }
         }
 
         public StreamConnectChannelInfo[] GetAvailableChannels()
@@ -309,7 +388,12 @@ namespace HKC.StreamConnect.Client
                         _sessionReady &&
                         _channels.CanDisplayChat(chat.ChannelId))
                     {
-                        _hud.AddChatMessage(chat.Text);
+                        _hud.AddChatMessage(
+                            chat.ChannelName,
+                            chat.UserLogin,
+                            chat.UserDisplayName,
+                            chat.Text
+                        );
                     }
                 }
             }
@@ -491,9 +575,9 @@ namespace HKC.StreamConnect.Client
                             "client.hello",
                             new
                             {
-                                clientVersion = "0.1.0",
+                                clientVersion = "0.1.0-beta.3",
                                 gameVersion = "3.4",
-                                modVersion = "0.1.0"
+                                modVersion = "0.1.0-beta.3"
                             },
                             cancellationToken
                         ).ConfigureAwait(false);
@@ -605,6 +689,8 @@ namespace HKC.StreamConnect.Client
 
                         string name =
                             author.Value<string>("displayName");
+                        string login =
+                            author.Value<string>("login");
 
                         string text =
                             payload.Value<string>("text");
@@ -626,10 +712,6 @@ namespace HKC.StreamConnect.Client
                             if (string.IsNullOrWhiteSpace(channelName))
                                 channelName = channelId;
 
-                            string display =
-                                "[" + channelName + "] " +
-                                name + ": " + text;
-
                             lock (_queueLock)
                             {
                                 if (_pendingChat.Count >= 100)
@@ -641,7 +723,10 @@ namespace HKC.StreamConnect.Client
                                     new PendingChat
                                     {
                                         ChannelId = channelId,
-                                        Text = display
+                                        ChannelName = channelName,
+                                        UserLogin = login,
+                                        UserDisplayName = name,
+                                        Text = text
                                     }
                                 );
                             }
@@ -845,12 +930,18 @@ namespace HKC.StreamConnect.Client
 
         private void OnDestroy()
         {
+            FlushSettings();
             _destroyed = true;
             _sessionReady = false;
             _connectionStatus = "Offline";
 
             if (_cancellation != null)
                 _cancellation.Cancel();
+        }
+
+        private void OnApplicationQuit()
+        {
+            FlushSettings();
         }
     }
 }

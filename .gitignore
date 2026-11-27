@@ -46,6 +46,7 @@ hud-ticket-response.json
 
 # Local development tools
 .tools/
+.vscode/
 
 # Temporary channel-registration backups
 .hkc-channel-registration-backup-*/

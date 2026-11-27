@@ -1,7 +1,78 @@
 # HKC StreamConnect
 
-Creator Self-Service Portal – Backend-Hotfix `v0.1.0-beta.2.1`
-(EventSub Multi-User).
+Creator Self-Service Portal mit Backend-Hotfix `v0.1.0-beta.2.1` und
+clientseitiger HUD-Anpassung – Zielversion `v0.1.0-beta.3`.
+
+## Client-HUD (Beta.3)
+
+Das F8-Menue bietet die Tabs Kanaele, Darstellung, Filter und Verbindung.
+Die bestehende Mehrkanalauswahl und Geraeteauthentifizierung bleiben erhalten.
+HUD-Position und -Groesse sind prozentual zur Bildschirmaufloesung; Layout,
+Schrift, Deckkraft, Zeilenumbruch, Anzeigedauer und Nachrichtenlimit lassen
+sich ohne Spielneustart aendern.
+X-/Y-Werte beziehen sich auf den nach HUD-Groesse verbleibenden sichtbaren
+Bewegungsbereich. Bestehende Konfigurationen werden beim Laden automatisch von
+Version 2 migriert, sodass ihre bisherige Bildschirmposition erhalten bleibt.
+Die HUD-Positionen bleiben als relative Prozentwerte gespeichert und werden bei
+Aufloesungsaenderungen nicht ueberschrieben. Die Menueskalierung ist separat
+von der HUD-Schriftgroesse einstellbar (75-200 Prozent in 5-Prozent-Schritten).
+
+Im Darstellungstab zeigt das Menue die erkannte Spielaufloesung und ihr
+Seitenverhaeltnis an. Die Live-Vorschau kann die aktuelle Aufloesung,
+vordefinierte Formate oder eine benutzerdefinierte Aufloesung verwenden.
+Benutzerdefinierte Breite und Hoehe sind positive Ganzzahlen von 1 bis 16384;
+die Vorschau passt das Format proportional in ihre Flaeche ein. Diese Auswahl
+veraendert weder die Spielaufloesung noch die Bildschirmgrenzen des echten HUDs.
+Die HUD-Einstellungen werden getrennt von der allgemeinen Konfiguration
+gespeichert.
+
+Nachrichtenfilter arbeiten lokal vor der Aufnahme in den sichtbaren
+Nachrichtenpuffer. Befehls-Praefixe, Bot-Konten, Benutzer-Blacklist und
+Wort-/Phrasenfilter lassen sich getrennt konfigurieren. Die Filter veraendern
+weder Gateway-Protokoll noch Kanalberechtigungen.
+
+### Lokale Client-Einstellungen (Config v4)
+
+Alle Dateien liegen unter `Application.persistentDataPath/HKC_StreamConnect`,
+also ausserhalb des Mod-Verzeichnisses:
+
+- `config.json` (ConfigVersion 4): Gateway-URL, Device-Auth-Basis-URL und
+  Kanalauswahl.
+- `hud-settings.json` (SettingsVersion 1): HUD-Position und -Darstellung,
+  Nachrichtenoptionen sowie UI- und Vorschauaufloesung.
+- `filters.json` (SettingsVersion 1): Befehls-/Bot-Filter, benutzerdefinierte
+  Blacklists und Wortfilter.
+- `credentials/`: bestehender geschuetzter Credential-Speicher; die drei
+  Einstellungsdateien enthalten keine Tokens oder Geraetegeheimnisse.
+
+Beim Upgrade von Config v3 werden HUD- und Filterwerte aus der alten
+`config.json` nur fuer jeweils fehlende Einstellungsdateien uebernommen.
+Vorhandene gueltige Dateien haben Vorrang. Fehlende Felder erhalten
+Feldstandardwerte; explizit leere Listen und `false` bleiben erhalten. Die
+Config v3 wird erst nach validierter Speicherung beider Einstellungsdateien
+durch die allgemeine Config v4 ersetzt. Wiederholte Starts ueberschreiben
+gueltige Einstellungsdateien nicht mit alten Werten.
+
+Dateien werden mit temporaeren Dateien im selben Verzeichnis ersetzt und die
+vorherige gueltige Fassung bleibt als `.bak` erhalten. Bei beschaedigtem JSON
+wird eine gueltige Sicherung wiederhergestellt und die beschaedigte Datei
+aufbewahrt. Sind Hauptdatei und Sicherung ungueltig, wird der Start mit einem
+Fehler abgebrochen, statt Einstellungen still mit Defaults zu ueberschreiben.
+Darstellungs- und Filterstandards lassen sich getrennt und erst nach
+ausdruecklicher Bestaetigung wiederherstellen.
+
+Den Client gegen die installierten Spielreferenzen bauen:
+
+```powershell
+dotnet build apps\client\bootstrap-phase3.1\StreamConnect.Client\StreamConnect.Client.csproj `
+  --configuration Release `
+  -p:GameManagedDirectory='C:\Path\To\7DaysToDie\7DaysToDie_Data\Managed'
+```
+
+Der Release-Build legt `HKC.StreamConnect.Client.dll` und `ModInfo.xml` unter
+`apps\client\bootstrap-phase3.1\StreamConnect.Client\bin\Release\netstandard2.1`
+ab. Fuer die Ingame-Abnahme diese Dateien zuerst in einen separaten lokalen
+Test-Modordner kopieren; der Build installiert nichts automatisch.
 
 ## Creator-Portal
 

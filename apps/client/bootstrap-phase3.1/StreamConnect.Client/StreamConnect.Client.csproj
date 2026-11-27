@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Version>0.1.0-beta.3</Version>
+    <AssemblyName>HKC.StreamConnect.Client</AssemblyName>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <LangVersion>7.3</LangVersion>
+    <Nullable>disable</Nullable>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <GameManagedDirectory Condition="'$(GameManagedDirectory)' == ''">$(GAME_MANAGED_DIR)</GameManagedDirectory>
+  </PropertyGroup>
+  <Target Name="RequireGameManagedDirectory" BeforeTargets="ResolveReferences">
+    <Error Condition="'$(GameManagedDirectory)' == ''" Text="Set GameManagedDirectory to 7 Days to Die's 7DaysToDie_Data\Managed directory." />
+  </Target>
+  <ItemGroup>
+    <Reference Include="Assembly-CSharp" HintPath="$(GameManagedDirectory)\Assembly-CSharp.dll" Private="false" />
+    <Reference Include="InControl" HintPath="$(GameManagedDirectory)\InControl.dll" Private="false" />
+    <Reference Include="Newtonsoft.Json" HintPath="$(GameManagedDirectory)\Newtonsoft.Json.dll" Private="false" />
+    <Reference Include="NGUI" HintPath="$(GameManagedDirectory)\NGUI.dll" Private="false" />
+    <Reference Include="System.Security" HintPath="$(GameManagedDirectory)\System.Security.dll" Private="false" />
+    <Reference Include="UnityEngine.CoreModule" HintPath="$(GameManagedDirectory)\UnityEngine.CoreModule.dll" Private="false" />
+    <Reference Include="UnityEngine.IMGUIModule" HintPath="$(GameManagedDirectory)\UnityEngine.IMGUIModule.dll" Private="false" />
+    <Reference Include="UnityEngine.InputLegacyModule" HintPath="$(GameManagedDirectory)\UnityEngine.InputLegacyModule.dll" Private="false" />
+    <Reference Include="UnityEngine.TextRenderingModule" HintPath="$(GameManagedDirectory)\UnityEngine.TextRenderingModule.dll" Private="false" />
+    <Reference Include="UnityEngine.UIModule" HintPath="$(GameManagedDirectory)\UnityEngine.UIModule.dll" Private="false" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Update="ModInfo.xml">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+  </ItemGroup>
+</Project>

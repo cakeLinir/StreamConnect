@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <GameManagedDirectory Condition="'$(GameManagedDirectory)' == ''">$(GAME_MANAGED_DIR)</GameManagedDirectory>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <Nullable>disable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="StreamConnectClientLogicTests.cs" />
+    <Compile Include="..\..\apps\client\bootstrap-phase3.1\StreamConnect.Client\StreamConnectClientLogic.cs" Link="StreamConnectClientLogic.cs" />
+    <Compile Include="..\..\apps\client\bootstrap-phase3.1\StreamConnect.Client\StreamConnectSettingsStore.cs" Link="StreamConnectSettingsStore.cs" />
+    <Compile Include="..\..\apps\client\bootstrap-phase3.1\StreamConnect.Client\StreamConnectConfig.cs" Link="StreamConnectConfig.cs" />
+    <Compile Include="UnityEnginePersistenceStubs.cs" />
+    <Reference Include="Newtonsoft.Json" HintPath="$(GameManagedDirectory)\Newtonsoft.Json.dll" />
+  </ItemGroup>
+</Project>
