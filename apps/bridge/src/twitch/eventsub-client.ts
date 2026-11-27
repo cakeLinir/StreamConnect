@@ -20,6 +20,15 @@ const HANDOVER_TIMEOUT_MS = 20000;
 
 const RETRY_BASE_MS = 1000;
 const RETRY_MAX_MS = 30000;
+const MAX_RETRY_ATTEMPTS = 6;
+const MAX_TIMER_DELAY_MS = 2_147_000_000;
+
+export type EventSubClientState =
+    | "connecting"
+    | "connected"
+    | "reconnecting"
+    | "retry_exhausted"
+    | "stopped";
 
 export interface EventSubClientOptions {
     url?: string;
@@ -39,6 +48,8 @@ export interface EventSubClientOptions {
 
     onConnectionStateChange?(connected: boolean): void;
 
+    onStateChange?(state: EventSubClientState): void;
+
     onError?(error: Error): void;
 }
 
@@ -48,6 +59,7 @@ interface Connection {
     sessionId: string | null;
 
     keepaliveSeconds: number;
+    welcomeHandled: boolean;
 
     keepaliveTimer:
     ReturnType<typeof setTimeout> | null;
@@ -77,7 +89,9 @@ export class EventSubClient {
     private stopped = true;
 
     private attempts = 0;
+    private pendingRetryAfterMs = 0;
     private connected = false;
+    private state: EventSubClientState = "stopped";
 
     constructor(options: EventSubClientOptions) {
         this.options = options;
@@ -136,6 +150,7 @@ export class EventSubClient {
 
         this.stopped = false;
         this.attempts = 0;
+        this.setState("connecting");
 
         this.connect(
             this.initialUrl,
@@ -153,6 +168,17 @@ export class EventSubClient {
 
         try {
             this.options.onConnectionStateChange?.(connected);
+        } catch (error) {
+            this.report(error);
+        }
+    }
+
+    private setState(state: EventSubClientState): void {
+        if (this.state === state) return;
+        this.state = state;
+
+        try {
+            this.options.onStateChange?.(state);
         } catch (error) {
             this.report(error);
         }
@@ -214,6 +240,8 @@ export class EventSubClient {
 
             keepaliveSeconds: 0,
 
+            welcomeHandled: false,
+
             keepaliveTimer: null,
 
             welcomeTimer: null,
@@ -223,16 +251,22 @@ export class EventSubClient {
 
         if (handover) {
             this.candidate = connection;
+            this.setState("reconnecting");
         } else {
             this.active = connection;
+            this.setState(
+                this.attempts === 0
+                    ? "connecting"
+                    : "reconnecting"
+            );
         }
 
         connection.welcomeTimer = setTimeout(
             () => {
-                if (!connection.sessionId) {
+                if (!connection.welcomeHandled) {
                     this.report(
                         new Error(
-                            "EventSub welcome timeout."
+                            "EventSub welcome or subscription deadline exceeded."
                         )
                     );
 
@@ -302,6 +336,14 @@ export class EventSubClient {
                             );
                         })
                         .catch(error => {
+                            const retryAfterMs =
+                                this.getRetryAfterMs(error);
+                            if (retryAfterMs !== null) {
+                                this.pendingRetryAfterMs = Math.max(
+                                    this.pendingRetryAfterMs,
+                                    retryAfterMs
+                                );
+                            }
                             this.report(error);
                             socket.terminate();
                         });
@@ -327,17 +369,45 @@ export class EventSubClient {
                 this.candidate = null;
 
                 this.cancelHandover();
+                if (
+                    this.active?.socket.readyState ===
+                    WebSocket.OPEN
+                ) {
+                    this.setState("connected");
+                }
             } else if (
                 this.active === connection
             ) {
                 this.active = null;
                 this.setConnected(false);
+                this.setState("reconnecting");
 
                 this.cancelHandover();
 
-                this.scheduleRetry();
+                const retryAfterMs =
+                    this.pendingRetryAfterMs;
+                this.pendingRetryAfterMs = 0;
+                this.scheduleRetry(retryAfterMs);
             }
         });
+    }
+
+    private getRetryAfterMs(error: unknown): number | null {
+        if (
+            typeof error !== "object" ||
+            error === null ||
+            !("retryAfterMs" in error) ||
+            typeof error.retryAfterMs !== "number" ||
+            !Number.isFinite(error.retryAfterMs) ||
+            error.retryAfterMs < 0
+        ) {
+            return null;
+        }
+
+        return Math.min(
+            error.retryAfterMs,
+            MAX_TIMER_DELAY_MS
+        );
     }
 
     private async handleMessage(
@@ -373,9 +443,20 @@ export class EventSubClient {
                 clearTimeout(
                     connection.welcomeTimer
                 );
-
-                connection.welcomeTimer = null;
             }
+            connection.welcomeTimer = setTimeout(
+                () => {
+                    if (!connection.welcomeHandled) {
+                        this.report(
+                            new Error(
+                                "EventSub subscription deadline exceeded."
+                            )
+                        );
+                        connection.socket.terminate();
+                    }
+                },
+                WELCOME_TIMEOUT_MS
+            );
 
             const handover =
                 this.candidate === connection;
@@ -391,6 +472,12 @@ export class EventSubClient {
                 session.id,
                 handover
             );
+
+            connection.welcomeHandled = true;
+            if (connection.welcomeTimer) {
+                clearTimeout(connection.welcomeTimer);
+                connection.welcomeTimer = null;
+            }
 
             if (
                 this.stopped ||
@@ -420,6 +507,7 @@ export class EventSubClient {
                     connection
                 );
                 this.setConnected(true);
+                this.setState("connected");
 
                 if (previous) {
                     this.clearTimers(previous);
@@ -438,6 +526,7 @@ export class EventSubClient {
                     connection
                 );
                 this.setConnected(true);
+                this.setState("connected");
             }
 
             return;
@@ -486,6 +575,8 @@ export class EventSubClient {
                 this.report(error);
                 return;
             }
+
+            this.setState("reconnecting");
 
             this.handoverTimer = setTimeout(
                 () => {
@@ -574,9 +665,18 @@ export class EventSubClient {
 
             candidate.socket.terminate();
         }
+
+        if (
+            !this.stopped &&
+            this.active?.socket.readyState === WebSocket.OPEN
+        ) {
+            this.setState("connected");
+        }
     }
 
-    private scheduleRetry(): void {
+    private scheduleRetry(
+        retryAfterMs = 0
+    ): void {
         if (
             this.stopped ||
             this.retryTimer ||
@@ -585,7 +685,13 @@ export class EventSubClient {
             return;
         }
 
-        const delay = Math.min(
+        if (this.attempts >= MAX_RETRY_ATTEMPTS) {
+            this.stopped = true;
+            this.setState("retry_exhausted");
+            return;
+        }
+
+        const backoffDelay = Math.min(
             RETRY_MAX_MS,
 
             RETRY_BASE_MS *
@@ -594,6 +700,10 @@ export class EventSubClient {
                 this.attempts++,
                 5
             )
+        );
+        const delay = Math.min(
+            Math.max(backoffDelay, retryAfterMs),
+            MAX_TIMER_DELAY_MS
         );
 
         this.retryTimer = setTimeout(
@@ -621,6 +731,7 @@ export class EventSubClient {
 
         this.stopped = true;
         this.setConnected(false);
+        this.setState("stopped");
 
         if (this.retryTimer) {
             clearTimeout(

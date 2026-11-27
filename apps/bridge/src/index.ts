@@ -10,12 +10,12 @@ import {
 } from "./services/oauth-runtime.js";
 
 import {
-    EventSubClient
-} from "./twitch/eventsub-client.js";
-
-import {
     EventSubSubscriptionManager
 } from "./twitch/eventsub-subscription-manager.js";
+
+import {
+    EventSubConnectionManager
+} from "./twitch/eventsub-connection-manager.js";
 
 import {
     convertEventSubChat
@@ -64,8 +64,16 @@ const linkedBeforeGateway: LinkedAccount[] = [];
 
 function registerLinkedAccount(account: LinkedAccount): void {
     if (shuttingDown) return;
-    if (!gatewayRegister) {
+    if (!gatewayRegister || !eventSubConnections) {
         linkedBeforeGateway.push(account);
+        if (gatewayRegister) {
+            gatewayRegister({
+                channelId: account.twitchUserId,
+                channelLogin: account.twitchLogin,
+                displayName: account.twitchLogin,
+                ownerTwitchId: account.twitchUserId
+            });
+        }
         return;
     }
     gatewayRegister({
@@ -75,20 +83,20 @@ function registerLinkedAccount(account: LinkedAccount): void {
         ownerTwitchId: account.twitchUserId
     });
 
-    const manager = subscriptionManager;
-    if (manager) {
-        void manager.onAccountLinked(account.streamerId).catch(() => {
-            console.error(
-                "[Bridge] New Twitch chat subscription could not be registered."
-            );
-        });
+    try {
+        eventSubConnections.ensureAccount(account.streamerId);
+    } catch (error) {
+        console.error(
+            "[Bridge] Could not start Twitch EventSub account:",
+            describeError(error)
+        );
     }
 }
 
-let eventSubClient: EventSubClient | null = null;
-
 let subscriptionManager:
     EventSubSubscriptionManager | null = null;
+let eventSubConnections:
+    EventSubConnectionManager | null = null;
 
 let shuttingDown = false;
 let startupFailed = false;
@@ -145,37 +153,6 @@ async function main(): Promise<void> {
         }
         return oauthRuntime.createChatAuthorization(twitchUserId);
     });
-    gatewaySetChatConnectionStatusHandler(twitchUserId => {
-        if (!subscriptionManager) {
-            throw new Error("Chat status is unavailable.");
-        }
-        return subscriptionManager.getChatStatus(
-            twitchUserId,
-            eventSubClient?.isConnected() ?? false
-        );
-    });
-    gatewaySetChatAuthorizationDisconnectHandler(async twitchUserId => {
-        if (!subscriptionManager) {
-            throw new Error("Chat disconnection is unavailable.");
-        }
-        await subscriptionManager.disconnectChatAuthorization(
-            twitchUserId
-        );
-    });
-
-    if (oauthRuntime) {
-        for (const streamerId of oauthRuntime.tokens.listStreamerIds()) {
-            const account = oauthRuntime.tokens.get(streamerId);
-            if (account) registerLinkedAccount(account);
-        }
-    }
-    for (const account of linkedBeforeGateway.splice(0)) {
-        registerLinkedAccount(account);
-    }
-
-    if (shuttingDown) {
-        return;
-    }
 
     if (oauthRuntime) {
         if (!config.oauth.clientId) {
@@ -192,121 +169,123 @@ async function main(): Promise<void> {
                 tokens: runtime.tokens,
                 oauth: runtime.oauth,
 
-                onError(streamerId, error) {
-                    console.error(
-                        `[Bridge] Subscription error for ${streamerId}:`,
-                        error.message
+                onError(failure) {
+                    console.error(JSON.stringify({
+                        event: "eventsub_subscription_failed",
+                        ...failure
+                    }));
+                    eventSubConnections?.markSubscriptionFailure(
+                        failure.twitchUserId
                     );
                 }
             });
 
         const manager = subscriptionManager;
+        eventSubConnections =
+            new EventSubConnectionManager({
+                subscriptions: manager,
+                async onNotification(
+                    streamerId,
+                    twitchUserId,
+                    notification
+                ) {
+                    if (shuttingDown) return;
+
+                    const converted =
+                        convertEventSubChat(notification);
+
+                    if (!converted) return;
+
+                    if (
+                        converted.message.channel.id !==
+                        twitchUserId
+                    ) {
+                        console.error(JSON.stringify({
+                            event: "eventsub_account_mismatch",
+                            streamerId,
+                            twitchUserId
+                        }));
+                        return;
+                    }
+
+                    if (!gatewaySend) {
+                        throw new Error(
+                            "Gateway sender unavailable."
+                        );
+                    }
+
+                    console.log(
+                        "[Bridge] Twitch chat received:",
+                        converted.eventSubMessageId
+                    );
+
+                    await gatewaySend(converted);
+
+                    console.log(
+                        "[Bridge] Twitch chat acknowledged:",
+                        converted.eventSubMessageId
+                    );
+                },
+                onAuthorizationRevoked(twitchUserId) {
+                    gatewayNotifyChatAuthorizationRevoked?.(
+                        twitchUserId
+                    );
+                },
+                onError(streamerId, twitchUserId, error) {
+                    console.error(JSON.stringify({
+                        event: "eventsub_connection_error",
+                        streamerId,
+                        twitchUserId,
+                        errorType: error.name
+                    }));
+                }
+            });
+
+        gatewaySetChatConnectionStatusHandler(twitchUserId => {
+            if (!eventSubConnections) {
+                throw new Error("Chat status is unavailable.");
+            }
+            return eventSubConnections.getChatStatus(twitchUserId);
+        });
+        gatewaySetChatAuthorizationDisconnectHandler(
+            async twitchUserId => {
+                if (!eventSubConnections) {
+                    throw new Error(
+                        "Chat disconnection is unavailable."
+                    );
+                }
+                await eventSubConnections
+                    .disconnectChatAuthorization(twitchUserId);
+            }
+        );
         gatewaySetChatAuthorizationSnapshotProvider(
             () => manager.getAuthorizedTwitchUserIds()
         );
 
-        eventSubClient = new EventSubClient({
-            async onWelcome(
-                sessionId,
-                reconnect
-            ) {
-                if (shuttingDown) {
-                    return;
-                }
+        for (const streamerId of runtime.tokens.listStreamerIds()) {
+            const account = runtime.tokens.get(streamerId);
+            if (account) registerLinkedAccount(account);
+        }
+        for (const account of linkedBeforeGateway.splice(0)) {
+            registerLinkedAccount(account);
+        }
 
-                console.log(
-                    "[Bridge] Twitch EventSub welcome:",
-                    reconnect
-                        ? "handover"
-                        : "new session"
-                );
+        if (shuttingDown) return;
 
-                await manager.onSessionWelcome(
-                    sessionId,
-                    reconnect
-                );
-            },
-
-            async onNotification(notification) {
-                if (shuttingDown) {
-                    return;
-                }
-
-                if (!manager.isSubscriptionActive(
-                    notification.payload.subscription.id
-                )) {
-                    return;
-                }
-
-                const converted =
-                    convertEventSubChat(
-                        notification
-                    );
-
-                if (!converted) {
-                    return;
-                }
-
-                if (!gatewaySend) {
-                    throw new Error(
-                        "Gateway sender unavailable."
-                    );
-                }
-
-                console.log(
-                    "[Bridge] Twitch chat received:",
-                    converted.eventSubMessageId
-                );
-
-                await gatewaySend(converted);
-
-                console.log(
-                    "[Bridge] Twitch chat acknowledged:",
-                    converted.eventSubMessageId
-                );
-            },
-
-            async onRevocation(message) {
-                console.warn(
-                    "[Bridge] Twitch subscription revoked:",
-                    message.payload.subscription.id,
-                    message.payload.subscription.status
-                );
-                const revokedTwitchUserId =
-                    await manager.handleRevocation(
-                    message.payload.subscription.id,
-                    message.payload.subscription.status
-                );
-                if (revokedTwitchUserId) {
-                    gatewayNotifyChatAuthorizationRevoked?.(
-                        revokedTwitchUserId
-                    );
-                }
-            },
-
-            onError(error) {
-                if (!shuttingDown) {
-                    console.error(
-                        "[Bridge] EventSub error:",
-                        error.message
-                    );
-                }
-            }
+        eventSubConnections.startAuthorizedAccounts();
+        console.log(
+            "[Bridge] Twitch EventSub accounts starting:",
+            manager.getAuthorizedAccounts().length
+        );
+    } else {
+        gatewaySetChatConnectionStatusHandler(() => ({
+            authorized: false,
+            eventSubConnected: false
+        }));
+        gatewaySetChatAuthorizationDisconnectHandler(async () => {
+            throw new Error("Twitch OAuth runtime unavailable.");
         });
 
-        if (!shuttingDown) {
-            eventSubClient.start();
-
-            console.log(
-                "[Bridge] Twitch EventSub started."
-            );
-
-            console.log(
-                "[Bridge] Stored Twitch streamers:",
-                runtime.tokens.listStreamerIds().length
-            );
-        }
-    } else {
         console.log(
             "[Bridge] Twitch EventSub inactive because OAuth is disabled."
         );
@@ -333,8 +312,8 @@ async function shutdownInternal(
     let cleanupFailed = false;
 
     try {
-        eventSubClient?.stop();
-        eventSubClient = null;
+        eventSubConnections?.close();
+        eventSubConnections = null;
     } catch (error) {
         cleanupFailed = true;
 

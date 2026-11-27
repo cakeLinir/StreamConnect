@@ -1,6 +1,7 @@
 # HKC StreamConnect
 
-Creator Self-Service Portal – Zielversion `v0.1.0-beta.2`.
+Creator Self-Service Portal – Backend-Hotfix `v0.1.0-beta.2.1`
+(EventSub Multi-User).
 
 ## Creator-Portal
 
@@ -10,6 +11,17 @@ standardmäßig privat. Im Dashboard kannst du anschließend die Chat-Berechtigu
 separat erteilen, den serverseitig bestätigten Autorisierungs- und
 EventSub-Status prüfen, die öffentliche Freigabe verwalten und die
 Chat-Autorisierung wieder trennen.
+
+Der EventSub-Multi-User-Hotfix verwendet eine eigene WebSocket-Session je
+autorisiertem Twitch-Konto. Architekturursache, Statusverhalten, Twitch-Limits
+und gezielte Live-Abnahme sind in den
+[Hotfix-Hinweisen](./docs/releases/0.1.0-beta.2.1/RELEASE-NOTES.md)
+dokumentiert. Er ändert weder Client-Protokoll noch Geräteauthentifizierung.
+
+Die Twitch-WebSocket-Limits gelten pro `Client-ID`/`User-ID`-Kombination, nicht
+global für alle Creator. Beim Bridge-Start werden höchstens zwei
+Kontoverbindungen gleichzeitig vorbereitet und aufgebaut; diese betriebliche
+Anlaufbegrenzung beschränkt nicht die Zahl dauerhaft aktiver Creator-Sessions.
 
 Die Oberfläche verwendet keine externen Frontend-Bibliotheken. Twitch-Tokens
 und interne Verbindungsdaten werden ausschließlich serverseitig verarbeitet.
@@ -49,10 +61,12 @@ Twitch-Credentials für diese Abnahme einsetzen. Die Anwendung lädt keine
 `.env`-Dateien automatisch; setze die Variablen in den jeweiligen PowerShell-
 Terminals.
 
-Voraussetzungen: Node.js `>=24 <25`, npm `>=11` und zwei Twitch-Anwendungen,
-jeweils mit den lokalen Redirect-URIs aus der Tabelle oben. Notiere Owner- und
-Bridge-Credentials getrennt. Erzeuge zwei zufällige Werte und bewahre sie für
-spätere lokale Starts sicher auf:
+Voraussetzungen: Node.js `>=24 <25`, npm `>=11` und die vorhandenen DEV-
+Twitch-Anwendungen für Owner-Portal und Bridge, jeweils mit den lokalen
+Redirect-URIs aus der Tabelle oben. Verwende keine produktiven Twitch-
+Anwendungen oder Credentials. Notiere DEV-Owner- und DEV-Bridge-Credentials
+getrennt. Erzeuge zwei zufällige Werte und bewahre sie für spätere lokale
+Starts sicher auf:
 
 ```powershell
 node -p "require('node:crypto').randomBytes(32).toString('hex')"
@@ -63,9 +77,12 @@ und einen anderen als `TWITCH_TOKEN_ENCRYPTION_KEY` (64 Hex-Zeichen). Erzeuge
 den Token-Schlüssel einmalig und ändere ihn nicht, solange die dazugehörige
 lokale Token-Datei weiterverwendet wird.
 
-Im Repository-Verzeichnis:
+Vor jedem Build den Hotfix-Worktree prüfen und verwenden:
 
 ```powershell
+Set-Location 'C:\Users\hunde\Documents\GitHub\StreamConnect-EventSub-Hotfix'
+Get-Location
+git branch --show-current
 npm ci
 npm run build
 New-Item -ItemType Directory -Force data\creator-acceptance | Out-Null
@@ -106,14 +123,34 @@ $env:TWITCH_TOKEN_FILE = Join-Path $PWD 'data\creator-acceptance\twitch-tokens.e
 npm run start:bridge
 ```
 
-Öffne `http://localhost:3007`, melde dich mit dem Test-Creator an und führe im
-Dashboard die Chat-Autorisierung aus. Prüfe, dass der Browser zum Bridge-
-Callback und anschließend zurück zum Dashboard geleitet wird. Verifiziere die
-registrierte Kanalidentität, den vom Gateway/Bridge gemeldeten
-Autorisierungsstatus sowie den EventSub-Status. Teste danach die Freigabe und
-das Trennen der Chat-Autorisierung; nach dem Trennen müssen Token und
-Subscription serverseitig entfernt und eine öffentliche Freigabe deaktiviert
-sein.
+Für die Mehrkonto-Abnahme öffne zwei getrennte Browserprofile oder private
+Browserkontexte. Melde in Profil A unter
+`http://localhost:3007/auth/twitch/start` das erste DEV-Testkonto an; melde
+Profil B mit einem anderen Twitch-Testkonto an. Schließe für beide Creator die
+lokale Registrierung ab. Öffne anschließend in jedem Profil das Dashboard und
+starte dort separat **Chat autorisieren**. Beide Konten verwenden dieselbe
+lokale Bridge-DEV-Anwendung, aber jeweils ihren eigenen Twitch-Login und
+User-Access-Token.
+
+Prüfe für beide Creator, dass der Browser über den lokalen Bridge-Callback zum
+Dashboard zurückkehrt, beide Konten als chat-autorisiert und EventSub-verbunden
+angezeigt werden und Nachrichten mit der jeweils richtigen Kanalidentität
+ankommen. Trenne danach nur Konto A: dessen Token und Subscription müssen
+entfernt sein, während Konto B verbunden bleibt und weiter Nachrichten
+empfängt. Nach erneutem Bridge-Start müssen noch autorisierte Konten ohne
+erneute Anmeldung wieder verbinden.
+
+Twitch erlaubt höchstens drei WebSocket-Verbindungen mit aktiven
+Subscriptions pro `Client-ID`/`User-ID`-Kombination, bis zu 300 aktive
+Subscriptions je Verbindung und `max_total_cost` 10 über die Subscriptions
+dieser Kombination. Eine Reconnect-URL zählt nicht als zusätzliche Verbindung.
+Das ist kein globales Limit für die Zahl verschiedener Creator. Unabhängig
+davon startet die Bridge höchstens zwei
+Kontoverbindungen parallel. Twitch verlangt die Subscription innerhalb von
+zehn Sekunden nach dem Welcome-Event; Token-Erneuerung erfolgt deshalb vor dem
+WebSocket-Start und der Subscription-Request hat ein kürzeres Timeout. Bei HTTP
+429 berücksichtigt die Bridge Twitch-Rate-Limit-Header und verwendet
+zusätzlich begrenzten exponentiellen Backoff.
 
 Eine echte Twitch-Autorisierung ist nur dann abgenommen, wenn diese Schritte mit
 echten, lokalen Test-Credentials tatsächlich ausgeführt wurden. Build- und
