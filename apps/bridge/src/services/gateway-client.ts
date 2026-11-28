@@ -200,9 +200,9 @@ function flushRevocations(): void {
         });
 
         ws.send(JSON.stringify(message), error => {
-            if (!error) return;
+            if (!error || socket !== ws) return;
             inflightRevocations.delete(twitchUserId);
-            if (socket === ws && !stopping) ws.terminate();
+            if (!stopping) ws.terminate();
         });
     }
 }
@@ -865,6 +865,7 @@ function connect(): void {
         clearHandshakeTimer();
         ready = false;
         socket = null;
+        inflightRevocations.clear();
 
         for (const delivery of pending.values()) {
             if (delivery.sentOn === ws) {
@@ -877,7 +878,6 @@ function connect(): void {
                 if (registration.messageId) {
                     registrationMessages.delete(registration.messageId);
                 }
-                inflightRevocations.clear();
                 registration.messageId = null;
                 registration.sentOn = null;
                 registration.status = "queued";

@@ -18,7 +18,7 @@ const Session = z.object({
     status: NonEmpty,
     connected_at: Timestamp,
     keepalive_timeout_seconds:
-        z.number().int().positive().nullable(),
+        z.number().int().min(1).max(600).nullable(),
     reconnect_url: z.string().nullable()
 });
 

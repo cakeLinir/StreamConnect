@@ -143,7 +143,7 @@ async function forceStop(bridge) {
     await bridge.exited;
 }
 
-async function createGateway(port, respondToHello = true) {
+async function createGateway(port, respondToHello = true, onMessage) {
     const server = new WebSocketServer({
         host: "127.0.0.1",
         port
@@ -180,7 +180,11 @@ async function createGateway(port, respondToHello = true) {
             }
 
             if (result.data.type !== "bridge.hello") {
-                ws.close(1008, "Unexpected message");
+                if (onMessage) {
+                    onMessage(result.data, ws);
+                } else {
+                    ws.close(1008, "Unexpected message");
+                }
                 return;
             }
 
@@ -380,8 +384,55 @@ try {
         }
     );
 
+    await test(
+        "Bridge replays an unacknowledged authorization revocation without channel registrations",
+        async () => {
+            const port = await freePort();
+            const twitchUserId = "123456789";
+            const revocationSockets = [];
+            const gateway = await createGateway(port, true, (message, ws) => {
+                assert.equal(message.type, "chat.authorization.revoked");
+                assert.deepEqual(message.payload, { twitchUserId });
+                revocationSockets.push(ws);
+                if (revocationSockets.length === 1) {
+                    ws.terminate();
+                    return;
+                }
+                ws.send(JSON.stringify(GatewayToBridgeSchema.parse({
+                    protocolVersion: 1,
+                    messageId: randomUUID(),
+                    type: "chat.authorization.revoked.ack",
+                    sentAt: new Date().toISOString(),
+                    payload: { accepted: true, twitchUserId }
+                })));
+            });
+
+            const gatewayUrl = process.env.BRIDGE_GATEWAY_URL;
+            const gatewaySecret = process.env.BRIDGE_GATEWAY_SECRET;
+            let bridge;
+            try {
+                process.env.BRIDGE_GATEWAY_URL = `ws://127.0.0.1:${port}`;
+                process.env.BRIDGE_GATEWAY_SECRET = SECRET;
+                bridge = await import("../../apps/bridge/dist/services/gateway-client.js");
+                bridge.notifyChatAuthorizationRevoked(twitchUserId);
+                await waitFor(
+                    () => revocationSockets.length === 2,
+                    "revocation replay after Gateway reconnect"
+                );
+                assert.notEqual(revocationSockets[0], revocationSockets[1]);
+            } finally {
+                await bridge?.closeGatewayClient();
+                await gateway.close();
+                if (gatewayUrl === undefined) delete process.env.BRIDGE_GATEWAY_URL;
+                else process.env.BRIDGE_GATEWAY_URL = gatewayUrl;
+                if (gatewaySecret === undefined) delete process.env.BRIDGE_GATEWAY_SECRET;
+                else process.env.BRIDGE_GATEWAY_SECRET = gatewaySecret;
+            }
+        }
+    );
+
     console.log(
-        `\nHKC Gateway reconnect integration: ${passed}/3 PASS`
+        `\nHKC Gateway reconnect integration: ${passed}/4 PASS`
     );
 } catch (error) {
     console.error(error);

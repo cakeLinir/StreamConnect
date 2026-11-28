@@ -19,6 +19,7 @@ export interface TwitchTokenRecord {
     streamerId: string;
     twitchUserId: string;
     twitchLogin: string;
+    authorizationId?: string;
     accessToken: string;
     refreshToken: string;
     scopes: string[];
@@ -89,6 +90,11 @@ function validateRecord(
                 `Invalid Twitch token field: ${field}`
             );
         }
+    }
+
+    if (record.authorizationId !== undefined &&
+        (typeof record.authorizationId !== "string" || !record.authorizationId.trim())) {
+        throw new Error("Invalid Twitch authorization ID.");
     }
 
     if (
@@ -423,85 +429,62 @@ export class TwitchTokenStore {
         return result;
     }
 
-    async save(
-        record: TwitchTokenRecord
-    ): Promise<void> {
-        this.requireLoaded();
-        validateRecord(record);
-
-        const snapshot = cloneRecord(record);
-
-        return this.enqueue(async () => {
-            for (
-                const existing of
-                this.records.values()
-            ) {
-                if (
-                    existing.streamerId !==
-                    snapshot.streamerId &&
-                    existing.twitchUserId ===
-                    snapshot.twitchUserId
-                ) {
-                    throw new Error(
-                        "Twitch account already linked to another streamer."
-                    );
-                }
-            }
-
-            const previous = this.records.get(
-                snapshot.streamerId
-            );
-
-            this.records.set(
-                snapshot.streamerId,
-                cloneRecord(snapshot)
-            );
-
-            try {
-                await this.persist();
-            } catch (error) {
-                if (previous) {
-                    this.records.set(
-                        snapshot.streamerId,
-                        previous
-                    );
-                } else {
-                    this.records.delete(
-                        snapshot.streamerId
-                    );
-                }
-
-                throw error;
-            }
-        });
+    async save(record: TwitchTokenRecord): Promise<void> {
+        await this.write(record.streamerId, record);
     }
 
-    async delete(
-        streamerId: string
+    async replace(
+        expected: TwitchTokenRecord,
+        record: TwitchTokenRecord | null
+    ): Promise<boolean> {
+        if (record && record.streamerId !== expected.streamerId) {
+            throw new Error("Twitch token replacement must use the same streamer ID.");
+        }
+        return this.write(expected.streamerId, record, expected);
+    }
+
+    async delete(streamerId: string): Promise<boolean> {
+        return this.write(streamerId, null);
+    }
+
+    private write(
+        streamerId: string,
+        record: TwitchTokenRecord | null,
+        expected?: TwitchTokenRecord
     ): Promise<boolean> {
         this.requireLoaded();
+        if (record) validateRecord(record);
+        const snapshot = record ? cloneRecord(record) : null;
 
         return this.enqueue(async () => {
-            const previous =
-                this.records.get(streamerId);
-
-            if (!previous) {
+            const current = this.records.get(streamerId);
+            if (expected && (
+                !current ||
+                current.authorizationId !== expected.authorizationId ||
+                current.twitchUserId !== expected.twitchUserId ||
+                current.accessToken !== expected.accessToken ||
+                current.refreshToken !== expected.refreshToken ||
+                current.updatedAt !== expected.updatedAt
+            )) {
                 return false;
             }
+            if (!snapshot && !current) return false;
 
-            this.records.delete(streamerId);
-
-            try {
-                await this.persist();
-            } catch (error) {
-                this.records.set(
-                    streamerId,
-                    previous
-                );
-
-                throw error;
+            const next = new Map(this.records);
+            if (snapshot) {
+                for (const existing of next.values()) {
+                    if (existing.streamerId !== streamerId &&
+                        existing.twitchUserId === snapshot.twitchUserId) {
+                        throw new Error("Twitch account already linked to another streamer.");
+                    }
+                }
+                next.set(streamerId, snapshot);
+            } else {
+                next.delete(streamerId);
             }
 
+            await this.persist(next);
+            this.records = next;
             return true;
         });
     }
@@ -545,11 +528,11 @@ export class TwitchTokenStore {
         }
     }
 
-    private async persist(): Promise<void> {
+    private async persist(records: Map<string, TwitchTokenRecord>): Promise<void> {
         const database: TokenDatabase = {
             version: 1,
             records: [
-                ...this.records.values()
+                ...records.values()
             ]
         };
 
@@ -597,7 +580,8 @@ export class TwitchTokenStore {
                 {
                     encoding: "utf8",
                     mode: 0o600,
-                    flag: "wx"
+                    flag: "wx",
+                    flush: true
                 }
             );
 

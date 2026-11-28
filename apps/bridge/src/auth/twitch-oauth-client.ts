@@ -11,6 +11,35 @@ const TWITCH_VALIDATE_URL =
 const TWITCH_REVOKE_URL =
     "https://id.twitch.tv/oauth2/revoke";
 
+export class TwitchOAuthError extends Error {
+    constructor(
+        readonly reason: "http" | "network" | "invalid_refresh_token" | "client_mismatch",
+        readonly httpStatus: number | null = null,
+        readonly retryAfterMs = 0
+    ) {
+        super({
+            http: `Twitch OAuth request failed: HTTP ${httpStatus}`,
+            network: "Twitch OAuth network request failed.",
+            invalid_refresh_token: "Twitch refresh token is invalid.",
+            client_mismatch: "Twitch token belongs to another application."
+        }[reason]);
+        this.name = "TwitchOAuthError";
+    }
+
+    get retryable(): boolean {
+        return this.reason === "network" || this.httpStatus === 408 ||
+            this.httpStatus === 429 || (this.httpStatus ?? 0) >= 500;
+    }
+}
+
+function retryAfterMs(response: Response): number {
+    const header = response.headers.get("retry-after");
+    const delay = header === null ? 0 : /^\d+$/.test(header)
+        ? Number(header) * 1000 : Date.parse(header) - Date.now();
+    const reset = Number(response.headers.get("ratelimit-reset")) * 1000 - Date.now();
+    return Math.max(0, Number.isFinite(delay) ? delay : 0, Number.isFinite(reset) ? reset : 0);
+}
+
 export interface TwitchOAuthConfig {
     clientId: string;
     clientSecret: string;
@@ -195,7 +224,7 @@ export class TwitchOAuthClient {
     private async postToken(
         parameters: URLSearchParams
     ): Promise<TwitchOAuthTokens> {
-        const response = await this.request(
+        const response = await this.fetchOAuth(
             TWITCH_TOKEN_URL,
             {
                 method: "POST",
@@ -210,9 +239,18 @@ export class TwitchOAuthClient {
         );
 
         if (!response.ok) {
-            throw new Error(
-                `Twitch token request failed: HTTP ${response.status}`
-            );
+            if (
+                parameters.get("grant_type") === "refresh_token" &&
+                (response.status === 400 || response.status === 401)
+            ) {
+                const body = await response.json().catch(() => null);
+                const message = typeof body?.message === "string"
+                    ? body.message.trim().toLowerCase().replace(/\.$/, "") : "";
+                if (message === "invalid refresh token" || body?.error === "invalid_grant") {
+                    throw new TwitchOAuthError("invalid_refresh_token", response.status);
+                }
+            }
+            throw new TwitchOAuthError("http", response.status, retryAfterMs(response));
         }
 
         const body = asObject(
@@ -304,7 +342,7 @@ export class TwitchOAuthClient {
             );
         }
 
-        const response = await this.request(
+        const response = await this.fetchOAuth(
             TWITCH_VALIDATE_URL,
             {
                 method: "GET",
@@ -318,9 +356,7 @@ export class TwitchOAuthClient {
         );
 
         if (!response.ok) {
-            throw new Error(
-                `Twitch token validation failed: HTTP ${response.status}`
-            );
+            throw new TwitchOAuthError("http", response.status, retryAfterMs(response));
         }
 
         const body = asObject(
@@ -335,9 +371,7 @@ export class TwitchOAuthClient {
         if (
             clientId !== this.config.clientId
         ) {
-            throw new Error(
-                "Twitch token belongs to another application."
-            );
+            throw new TwitchOAuthError("client_mismatch");
         }
 
         return {
@@ -357,6 +391,14 @@ export class TwitchOAuthClient {
                 body.expires_in
             )
         };
+    }
+
+    private async fetchOAuth(url: string, options: RequestInit): Promise<Response> {
+        try {
+            return await this.request(url, options);
+        } catch {
+            throw new TwitchOAuthError("network");
+        }
     }
 
     async revokeToken(accessToken: string): Promise<void> {

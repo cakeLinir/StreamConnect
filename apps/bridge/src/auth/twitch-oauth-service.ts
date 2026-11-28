@@ -1,4 +1,4 @@
-
+import { randomUUID } from "node:crypto";
 import {
     OAuthStateStore
 } from "./oauth-state-store.js";
@@ -243,6 +243,7 @@ export class TwitchOAuthService {
             streamerId: pending.streamerId,
             twitchUserId: identity.userId,
             twitchLogin: identity.login,
+            authorizationId: randomUUID(),
             accessToken: issued.accessToken,
             refreshToken: issued.refreshToken,
             scopes: identity.scopes,
