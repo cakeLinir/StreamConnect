@@ -309,7 +309,9 @@ async function main(): Promise<void> {
         // are eligible. Do not queue messages for unrelated recipients.
         const activeHudForDelivery = hud;
         const activeDeliveryStore = deliveries;
+        let persistedChatHandoffs = 0;
         bridge.setPersistedChatHandler((eventSubMessageId, channelId) => {
+            persistedChatHandoffs++;
             const recipients = new Set<string>();
 
             for (const identity of activeHudForDelivery.authenticated.values()) {
@@ -436,6 +438,19 @@ async function main(): Promise<void> {
         const activeOwnerHttp = ownerHttp;
         const activeOwnerSessions = ownerSessions;
 
+        function reportOperations(): void {
+            console.log(JSON.stringify({
+                event: "gateway_community_health",
+                timestamp: new Date().toISOString(),
+                persistedChatHandoffs,
+                hud: activeHud.getOperationalCounts(),
+                deviceRateLimitRejections: activeDeviceAuth?.getRateLimitRejections() ?? null
+            }));
+        }
+
+        const operationsTimer = setInterval(reportOperations, 60_000);
+        operationsTimer.unref();
+
         let closing: Promise<void> | null = null;
 
         runtime = {
@@ -444,6 +459,7 @@ async function main(): Promise<void> {
                     return closing;
                 }
 
+                clearInterval(operationsTimer);
                 closing = (async () => {
                     const errors: unknown[] = [];
 
@@ -537,6 +553,7 @@ async function main(): Promise<void> {
         };
 
         if (!shuttingDown) {
+            reportOperations();
             console.log(
                 `[HKC StreamConnect] Gateway v${APP_VERSION} gestartet.`
             );

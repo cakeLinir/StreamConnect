@@ -21,7 +21,7 @@ Betriebs.
 | Phase | Ziel | Inhalt |
 | --- | --- | --- |
 | 8.1 | Community-Integration | Beta.3-Client und Beta.2.2-Bridge integrieren, aktuelle Produktdokumentation auf kostenlose Nutzung umstellen und die gemeinsame Basis lokal prüfen. |
-| 8.2 | Community-Zugriff und Betriebssicherheit | Zugang für die Community vorbereiten, Geräteschutz und Kanalberechtigungen prüfen sowie Betriebsmonitoring und Wiederherstellung bewerten. |
+| 8.2 | Community-Zugriff und Betriebssicherheit | Authentifizierten kostenlosen Zugriff, Geräteschutz und Kanalrechte lokal geprüft. Kapazitätsgrenzen und Betriebsdiagnose dokumentiert. |
 | 8.3 | Distribution und Produktdokumentation | Autorisierte Bezugswege sowie die Installations- und Updatehinweise für die Distribution vorbereiten. |
 | 8.4 | Release Candidate und Abnahme | Den vorgesehenen Release Candidate paketieren und die offenen Abnahmefälle für Langzeitbetrieb sowie Gateway-ACK unter Last klären. |
 | 8.5 | Beta.4 Community-Release | Nach dokumentierter Abnahme und Freigabe durch den Produkteigentümer die Community-Version bereitstellen. |
@@ -36,24 +36,25 @@ sind zwei produktiv protokollierte Token-Erneuerungen für die Bridge
 Das Verfahren zur Langzeitabnahme steht in den
 [Beta.2.2-Betriebshinweisen](./releases/0.1.0-beta.2.2/DEPLOYMENT-AND-ROLLBACK.md).
 
-Der aus Beta.2.2 übernommene Gateway-Lastfall
-`tests/gateway/hud-memory-continuous-ack-runtime.mjs` ist offen. Der
-dokumentierte Lauf brach mit `Timeout: persisted ACK batch` ab. Weitere
-ACK-Tests decken andere Szenarien ab. Für den Release Candidate steht eine
-vollständige Abnahme dieses Lastfalls aus.
+Der Gateway-ACK-Lastfall aus Beta.2.2 wird für die Release-Abnahme separat
+geführt. Einzelne Läufe endeten mit `Timeout: persisted ACK batch`.
+Die [ACK-Untersuchung](community/GATEWAY-ACK.md) dokumentiert die lokalen
+Vergleichsläufe und die verbleibende Unsicherheit.
 
 Der Produkteigentümer muss die Nutzungsbedingungen vor der Veröffentlichung
 freigeben. [Entwurf der Nutzungsbedingungen](../EULA.md)
 
-## Vorbereitung für Phase 8.2
+## Vorbereitung für Phase 8.3
 
-- Den lokal geprüften Phase-8.1-Commit als Basis verwenden und den Startauftrag
+- Den lokal geprüften Phase-8.2-Commit als Basis verwenden und den Startauftrag
   des Produkteigentümers abwarten.
-- Für die Prüfung des Community-Zugriffs eine isolierte Testumgebung mit
-  vorhandenen Geräte-Credentials, zwei getrennten Twitch-Testkonten sowie
-  einem privaten und einem öffentlichen Testkanal vorsehen.
-- Die vorhandenen Nachweise zu Twitch-Refreshs und den offenen Gateway-ACK-Fall
-  als Ausgangslage für die Betriebsprüfung erfassen.
+- Paketumfang, autorisierte Bezugswege sowie Versionskennzeichnung und
+  Prüfsummen der Community-Artefakte festlegen. Die Komponentenmetadaten
+  dieser Entwicklungsphase entsprechen der Phase-8.1-Basis.
+- Installations- und Rückrollhinweise für bestehende Geräte und den
+  Nutzungsentwurf für die Freigabe vorbereiten. Den ACK-Lastfall und die
+  produktive Langzeitbeobachtung in die Abnahme des Release Candidates
+  übernehmen.
 
 ## Vorgemerkte Folgereleases
 

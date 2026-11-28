@@ -219,6 +219,13 @@ export async function startDeviceAuthHttpServer(
 
     const globalRegistrationLimiter = new RateLimiter(60);
     const globalTicketLimiter = new RateLimiter(600);
+    const rateLimitRejections = {
+        registrationIp: 0,
+        registrationGlobal: 0,
+        ticketIp: 0,
+        ticketGlobal: 0,
+        ticketDevice: 0
+    };
 
     async function handle(
         request: IncomingMessage,
@@ -261,10 +268,14 @@ export async function startDeviceAuthHttpServer(
                 ? globalRegistrationLimiter
                 : globalTicketLimiter;
 
-            if (
-                !limiter.allow(clientIp) ||
-                !globalLimiter.allow()
-            ) {
+            if (!limiter.allow(clientIp)) {
+                rateLimitRejections[isRegistration ? "registrationIp" : "ticketIp"]++;
+                rateLimited(response);
+                return;
+            }
+
+            if (!globalLimiter.allow()) {
+                rateLimitRejections[isRegistration ? "registrationGlobal" : "ticketGlobal"]++;
                 rateLimited(response);
                 return;
             }
@@ -317,6 +328,7 @@ export async function startDeviceAuthHttpServer(
             }
 
             if (!deviceTicketLimiter.allow(identity.deviceId)) {
+                rateLimitRejections.ticketDevice++;
                 rateLimited(response);
                 return;
             }
@@ -390,6 +402,7 @@ export async function startDeviceAuthHttpServer(
 
     return {
         port: address.port,
+        getRateLimitRejections: () => ({ ...rateLimitRejections }),
 
         async close(): Promise<void> {
             clearInterval(cleanupTimer);

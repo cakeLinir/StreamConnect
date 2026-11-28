@@ -43,8 +43,9 @@ import type {
 import { HudAckTracker } from "../messaging/hud-ack-tracker.js";
 import { createHudMessageId } from "../messaging/hud-message-id.js";
 
-import type {
-    HudFilterStore
+import {
+    HudFilterCapacityError,
+    type HudFilterStore
 } from "../filters/hud-filter-store.js";
 
 export interface HudServerOptions {
@@ -137,6 +138,12 @@ export async function startHudServer(options: HudServerOptions) {
     const selections = new Map<WebSocket, readonly string[]>();
     const ackTrackers = new Map<WebSocket, HudAckTracker>();
     const readySessions = new Set<WebSocket>();
+    const deliveryTotals = {
+        chatFramesQueued: 0,
+        acknowledgementsPersisted: 0,
+        ackTimeouts: 0,
+        rejectedAcks: 0
+    };
 
     const acknowledgedInSession = new Map<
         WebSocket,
@@ -755,6 +762,7 @@ export async function startHudServer(options: HudServerOptions) {
             return false;
         }
 
+        deliveryTotals.chatFramesQueued++;
         entry.timer = setTimeout(() => {
             entry.timer = null;
 
@@ -798,6 +806,7 @@ export async function startHudServer(options: HudServerOptions) {
                 return;
             }
 
+            deliveryTotals.ackTimeouts++;
             if (
                 getSessionAttempts(ws, entry.protocolMessageId) >=
                 maxSessionAttempts
@@ -1379,27 +1388,6 @@ export async function startHudServer(options: HudServerOptions) {
                         );
                     }
 
-                    const excludedUsers = filterStore.list(recipientId);
-
-                    // Auch andere aktive HUD-Sitzungen desselben
-                    // EmpfÃ¤ngers erhalten den aktuellen Filterstand.
-                    for (const [client, clientIdentity] of authenticated) {
-                        if (
-                            clientIdentity.recipientId !== recipientId ||
-                            !readySessions.has(client) ||
-                            client.readyState !== WebSocket.OPEN
-                        ) {
-                            continue;
-                        }
-
-                        send(
-                            client,
-                            envelope("filter.list.updated", {
-                                excludedUsers
-                            })
-                        );
-                    }
-
                     // Bereits laufende Retries erneut gegen die
                     // aktuellen Ausschlussregeln prÃ¼fen.
                     for (const [client, clientIdentity] of authenticated) {
@@ -1426,7 +1414,40 @@ export async function startHudServer(options: HudServerOptions) {
                             }
                         }
                     }
+
+                    const excludedUsers = filterStore.list(recipientId);
+
+                    // Auch andere aktive HUD-Sitzungen desselben
+                    // EmpfÃ¤ngers erhalten den aktuellen Filterstand.
+                    for (const [client, clientIdentity] of authenticated) {
+                        if (
+                            clientIdentity.recipientId !== recipientId ||
+                            !readySessions.has(client) ||
+                            client.readyState !== WebSocket.OPEN
+                        ) {
+                            continue;
+                        }
+
+                        send(
+                            client,
+                            envelope("filter.list.updated", {
+                                excludedUsers
+                            })
+                        );
+                    }
                 } catch (error) {
+                    if (error instanceof HudFilterCapacityError) {
+                        send(
+                            ws,
+                            envelope("error", {
+                                code: "RATE_LIMITED",
+                                message: error.message,
+                                retryable: false
+                            })
+                        );
+                        return;
+                    }
+
                     console.error(
                         "[Gateway] HUD filter operation failed:",
                         error
@@ -1559,6 +1580,7 @@ export async function startHudServer(options: HudServerOptions) {
                 const deliveryStore = options.deliveryStore;
 
                 if (!identity || !tracker || !deliveryStore) {
+                    deliveryTotals.rejectedAcks++;
                     ws.close(1008, "ACK processing unavailable");
                     return;
                 }
@@ -1579,6 +1601,7 @@ export async function startHudServer(options: HudServerOptions) {
                         return;
                     }
 
+                    deliveryTotals.rejectedAcks++;
                     ws.close(1008, "Unknown delivery ACK");
                     return;
                 }
@@ -1607,13 +1630,16 @@ export async function startHudServer(options: HudServerOptions) {
                     tracked.eventSubMessageId
                 );
 
-                if (!acknowledged) {
+                if (acknowledged) {
+                    deliveryTotals.acknowledgementsPersisted++;
+                } else {
                     const existing = deliveryStore.getDelivery(
                         identity.recipientId,
                         tracked.eventSubMessageId
                     );
 
                     if (existing?.status !== "acknowledged") {
+                        deliveryTotals.rejectedAcks++;
                         ws.close(1008, "Delivery ACK rejected");
                         return;
                     }
@@ -1762,6 +1788,26 @@ export async function startHudServer(options: HudServerOptions) {
         getActiveChannels,
         deliverPending,
         refreshChannelPublication,
+        getOperationalCounts() {
+            const devices = new Set<string>();
+            let authenticatedOpen = 0;
+            let readyOpen = 0;
+
+            for (const [ws, identity] of authenticated) {
+                if (ws.readyState !== WebSocket.OPEN) continue;
+                authenticatedOpen++;
+                if (!readySessions.has(ws)) continue;
+                readyOpen++;
+                if (identity.kind === "device") devices.add(identity.recipientId);
+            }
+
+            return {
+                authenticatedOpen,
+                readyOpen,
+                connectedDevices: devices.size,
+                ...deliveryTotals
+            };
+        },
 
         async close(): Promise<void> {
             closing = true;

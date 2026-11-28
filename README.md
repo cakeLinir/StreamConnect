@@ -19,6 +19,10 @@ durch den Produkteigentümer steht aus.
 Das nächste Gesamtrelease ist `0.1.0-beta.4`. Die geplanten
 Komponentenversionen, der Abnahmestand und die weiteren Entwicklungsschritte
 stehen in der [Community-Roadmap](./docs/ROADMAP.md).
+Die [Zugriffs- und Kapazitätsdokumentation](./docs/community/ACCESS-AND-LIMITS.md)
+beschreibt Geräte-Credentials, Kanalrechte und Betriebsgrenzen. Die
+[Betriebsdiagnose](./docs/community/OPERATIONS.md) erläutert die Auswertung von
+Gateway- und Bridge-Messwerten.
 
 ## Installation und Update des Clients
 

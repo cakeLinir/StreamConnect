@@ -13,6 +13,7 @@ namespace HKC.StreamConnect.Client
 {
     public sealed class StreamConnectGatewayClient : MonoBehaviour
     {
+        private const int MaxPendingLogs = 100;
         private StreamConnectConfig _config;
 
         private readonly object _queueLock = new object();
@@ -402,7 +403,12 @@ namespace HKC.StreamConnect.Client
         private void QueueLog(string text)
         {
             lock (_queueLock)
+            {
+                if (_pendingLogs.Count >= MaxPendingLogs)
+                    _pendingLogs.Dequeue();
+
                 _pendingLogs.Enqueue(text);
+            }
         }
 
         private void StartConnection()

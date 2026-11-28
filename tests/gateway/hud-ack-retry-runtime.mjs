@@ -434,6 +434,14 @@ async function main() {
         "PASS - HUD-Verbindung bleibt aktiv."
     );
 
+    const counts = server.getOperationalCounts();
+    assert.equal(counts.authenticatedOpen, 1);
+    assert.equal(counts.readyOpen, 1);
+    assert.equal(counts.chatFramesQueued, 4);
+    assert.equal(counts.acknowledgementsPersisted, 2);
+    assert.ok(counts.ackTimeouts >= 2);
+    assert.equal(counts.rejectedAcks, 0);
+
     console.log(
         "PASS - Automatische ACK-Wiederholung bestanden."
     );

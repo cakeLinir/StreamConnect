@@ -3,6 +3,15 @@ import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 
+// The protocol v1 filter.list.updated payload supports at most 1,000 entries.
+const MAX_FILTER_ENTRIES = 1000;
+
+export class HudFilterCapacityError extends Error {
+    constructor() {
+        super("HUD filter capacity reached.");
+    }
+}
+
 export type FilterScope = "global" | "channel";
 
 export interface ExcludedUser {
@@ -106,17 +115,32 @@ export class HudFilterStore {
                 twitch_login,
                 created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?)
+            SELECT ?, ?, ?, ?, ?, ?
+            WHERE NOT EXISTS (
+                SELECT 1 FROM hud_excluded_users
+                WHERE recipient_id = ?
+                LIMIT 1 OFFSET ?
+            )
         `).run(
             recipientId,
             scope,
             normalizedChannel,
             twitchUserId,
             twitchLogin.toLowerCase(),
-            new Date().toISOString()
+            new Date().toISOString(),
+            recipientId,
+            MAX_FILTER_ENTRIES - 1
         );
 
-        return result.changes === 1;
+        if (result.changes === 1) return true;
+
+        const existing = this.db.prepare(`
+            SELECT 1 FROM hud_excluded_users
+            WHERE recipient_id = ? AND scope = ? AND channel_id = ? AND twitch_user_id = ?
+        `).get(recipientId, scope, normalizedChannel, twitchUserId);
+        if (existing) return false;
+
+        throw new HudFilterCapacityError();
     }
 
     remove(
@@ -168,7 +192,12 @@ export class HudFilterStore {
             FROM hud_excluded_users
             WHERE recipient_id = ?
             ORDER BY scope, channel_id, twitch_login
-        `).all(recipientId) as unknown as ExcludedUser[];
+            LIMIT ?
+        `).all(recipientId, MAX_FILTER_ENTRIES + 1) as unknown as ExcludedUser[];
+
+        if (rows.length > MAX_FILTER_ENTRIES) {
+            throw new HudFilterCapacityError();
+        }
 
         return rows.map(row => ({
             ...row,
