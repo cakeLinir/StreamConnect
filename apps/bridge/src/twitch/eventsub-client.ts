@@ -3,6 +3,7 @@ import WebSocket from "ws";
 import {
     EventSubMessageSchema,
     isWelcome,
+    isKeepalive,
     isReconnect,
     isNotification,
     isRevocation,
@@ -17,6 +18,7 @@ const DEFAULT_URL =
 const CONNECT_TIMEOUT_MS = 10000;
 const WELCOME_TIMEOUT_MS = 10000;
 const HANDOVER_TIMEOUT_MS = 20000;
+const KEEPALIVE_GRACE_MS = 1000;
 
 const RETRY_BASE_MS = 1000;
 const RETRY_MAX_MS = 30000;
@@ -29,6 +31,17 @@ export type EventSubClientState =
     | "reconnecting"
     | "retry_exhausted"
     | "stopped";
+
+export class EventSubConnectionError extends Error {
+    constructor(
+        readonly reason: string,
+        message: string,
+        readonly closeCode?: number
+    ) {
+        super(message);
+        this.name = "EventSubConnectionError";
+    }
+}
 
 export interface EventSubClientOptions {
     url?: string;
@@ -48,7 +61,7 @@ export interface EventSubClientOptions {
 
     onConnectionStateChange?(connected: boolean): void;
 
-    onStateChange?(state: EventSubClientState): void;
+    onStateChange?(state: EventSubClientState, retryAfterMs?: number): void;
 
     onError?(error: Error): void;
 }
@@ -102,7 +115,7 @@ export class EventSubClient {
         this.validateUrl(this.initialUrl);
     }
 
-    private validateUrl(value: string): void {
+    private validateUrl(value: string, handover = false): void {
         const url = new URL(value);
 
         if (
@@ -120,7 +133,7 @@ export class EventSubClient {
             url.hostname ===
             "eventsub.wss.twitch.tv" &&
             url.port === "" &&
-            url.pathname === "/ws"
+            (handover || url.pathname === "/ws")
         ) {
             return;
         }
@@ -150,6 +163,7 @@ export class EventSubClient {
 
         this.stopped = false;
         this.attempts = 0;
+        this.pendingRetryAfterMs = 0;
         this.setState("connecting");
 
         this.connect(
@@ -173,12 +187,12 @@ export class EventSubClient {
         }
     }
 
-    private setState(state: EventSubClientState): void {
+    private setState(state: EventSubClientState, retryAfterMs?: number): void {
         if (this.state === state) return;
         this.state = state;
 
         try {
-            this.options.onStateChange?.(state);
+            this.options.onStateChange?.(state, retryAfterMs);
         } catch (error) {
             this.report(error);
         }
@@ -199,6 +213,11 @@ export class EventSubClient {
         }
     }
 
+    private isCurrent(connection: Connection): boolean {
+        return !this.stopped &&
+            (connection === this.active || connection === this.candidate);
+    }
+
     private connect(
         url: string,
         handover: boolean
@@ -210,7 +229,7 @@ export class EventSubClient {
         let socket: WebSocket;
 
         try {
-            this.validateUrl(url);
+            this.validateUrl(url, handover);
 
             socket = new WebSocket(url, {
                 handshakeTimeout:
@@ -221,8 +240,11 @@ export class EventSubClient {
 
                 perMessageDeflate: false
             });
-        } catch (error) {
-            this.report(error);
+        } catch {
+            this.report(new EventSubConnectionError(
+                "socket_open_failed",
+                "Could not open the EventSub WebSocket."
+            ));
 
             if (handover) {
                 this.cancelHandover();
@@ -263,12 +285,11 @@ export class EventSubClient {
 
         connection.welcomeTimer = setTimeout(
             () => {
-                if (!connection.welcomeHandled) {
-                    this.report(
-                        new Error(
-                            "EventSub welcome or subscription deadline exceeded."
-                        )
-                    );
+                if (this.isCurrent(connection) && !connection.welcomeHandled) {
+                    this.report(new EventSubConnectionError(
+                        "welcome_timeout",
+                        "EventSub welcome deadline exceeded."
+                    ));
 
                     socket.terminate();
                 }
@@ -279,16 +300,15 @@ export class EventSubClient {
         socket.on(
             "message",
             (raw, isBinary) => {
-                if (this.stopped) {
+                if (!this.isCurrent(connection)) {
                     return;
                 }
 
                 if (isBinary) {
-                    this.report(
-                        new Error(
-                            "Binary EventSub message."
-                        )
-                    );
+                    this.report(new EventSubConnectionError(
+                        "invalid_frame",
+                        "Binary EventSub message."
+                    ));
 
                     socket.terminate();
                     return;
@@ -304,15 +324,19 @@ export class EventSubClient {
                         EventSubMessageSchema.parse(
                             decoded
                         );
-                } catch (error) {
-                    this.report(error);
+                } catch {
+                    this.report(new EventSubConnectionError(
+                        "invalid_message",
+                        "Invalid EventSub JSON message."
+                    ));
                     socket.terminate();
                     return;
                 }
 
                 if (
-                    connection.sessionId &&
-                    connection === this.active
+                    connection.welcomeHandled &&
+                    connection === this.active &&
+                    (isKeepalive(message) || isNotification(message))
                 ) {
                     this.resetKeepalive(
                         connection
@@ -323,7 +347,7 @@ export class EventSubClient {
                     connection.queue
                         .then(async () => {
                             if (
-                                this.stopped ||
+                                !this.isCurrent(connection) ||
                                 socket.readyState !==
                                 WebSocket.OPEN
                             ) {
@@ -336,6 +360,7 @@ export class EventSubClient {
                             );
                         })
                         .catch(error => {
+                            if (!this.isCurrent(connection)) return;
                             const retryAfterMs =
                                 this.getRetryAfterMs(error);
                             if (retryAfterMs !== null) {
@@ -350,31 +375,33 @@ export class EventSubClient {
             }
         );
 
-        socket.on("error", error => {
-            if (!this.stopped) {
-                this.report(error);
+        socket.on("error", () => {
+            if (this.isCurrent(connection)) {
+                this.report(new EventSubConnectionError(
+                    "socket_error",
+                    "EventSub WebSocket transport error."
+                ));
             }
         });
 
-        socket.on("close", () => {
+        socket.on("close", code => {
             this.clearTimers(connection);
 
-            if (this.stopped) {
+            if (!this.isCurrent(connection)) {
                 return;
             }
+
+            this.report(new EventSubConnectionError(
+                "socket_closed",
+                "EventSub WebSocket closed.",
+                code
+            ));
 
             if (
                 this.candidate === connection
             ) {
                 this.candidate = null;
-
                 this.cancelHandover();
-                if (
-                    this.active?.socket.readyState ===
-                    WebSocket.OPEN
-                ) {
-                    this.setState("connected");
-                }
             } else if (
                 this.active === connection
             ) {
@@ -382,12 +409,8 @@ export class EventSubClient {
                 this.setConnected(false);
                 this.setState("reconnecting");
 
-                this.cancelHandover();
-
-                const retryAfterMs =
-                    this.pendingRetryAfterMs;
-                this.pendingRetryAfterMs = 0;
-                this.scheduleRetry(retryAfterMs);
+                // A welcome may still arrive on Twitch's handover socket.
+                if (!this.candidate) this.retryAfterClose();
             }
         });
     }
@@ -429,7 +452,8 @@ export class EventSubClient {
                 session.keepalive_timeout_seconds ===
                 null
             ) {
-                throw new Error(
+                throw new EventSubConnectionError(
+                    "invalid_welcome",
                     "EventSub welcome has no keepalive timeout."
                 );
             }
@@ -446,16 +470,15 @@ export class EventSubClient {
             }
             connection.welcomeTimer = setTimeout(
                 () => {
-                    if (!connection.welcomeHandled) {
-                        this.report(
-                            new Error(
-                                "EventSub subscription deadline exceeded."
-                            )
-                        );
+                    if (this.isCurrent(connection) && !connection.welcomeHandled) {
+                        this.report(new EventSubConnectionError(
+                            "subscription_timeout",
+                            "EventSub subscription deadline exceeded."
+                        ));
                         connection.socket.terminate();
                     }
                 },
-                WELCOME_TIMEOUT_MS
+                session.keepalive_timeout_seconds * 1000
             );
 
             const handover =
@@ -502,6 +525,7 @@ export class EventSubClient {
                 this.clearHandoverTimer();
 
                 this.attempts = 0;
+                this.pendingRetryAfterMs = 0;
 
                 this.resetKeepalive(
                     connection
@@ -521,6 +545,7 @@ export class EventSubClient {
                 this.active === connection
             ) {
                 this.attempts = 0;
+                this.pendingRetryAfterMs = 0;
 
                 this.resetKeepalive(
                     connection
@@ -540,9 +565,9 @@ export class EventSubClient {
         }
 
         if (isNotification(message)) {
-            await this.options.onNotification(
-                message
-            );
+            // Waiting for the Gateway ACK can outlast Twitch's handover window.
+            // Gateway controls its own pending delivery limit.
+            void this.deliverNotification(message);
         } else if (
             isRevocation(message)
         ) {
@@ -561,7 +586,8 @@ export class EventSubClient {
 
             if (!url) {
                 this.report(
-                    new Error(
+                    new EventSubConnectionError(
+                        "missing_reconnect_url",
                         "Missing EventSub reconnect URL."
                     )
                 );
@@ -570,9 +596,12 @@ export class EventSubClient {
             }
 
             try {
-                this.validateUrl(url);
-            } catch (error) {
-                this.report(error);
+                this.validateUrl(url, true);
+            } catch {
+                this.report(new EventSubConnectionError(
+                    "untrusted_reconnect_url",
+                    "Untrusted EventSub WebSocket reconnect URL."
+                ));
                 return;
             }
 
@@ -580,11 +609,10 @@ export class EventSubClient {
 
             this.handoverTimer = setTimeout(
                 () => {
-                    this.report(
-                        new Error(
-                            "EventSub handover timeout."
-                        )
-                    );
+                    this.report(new EventSubConnectionError(
+                        "handover_timeout",
+                        "EventSub handover timeout."
+                    ));
 
                     this.cancelHandover();
                 },
@@ -595,6 +623,21 @@ export class EventSubClient {
                 url,
                 true
             );
+        }
+    }
+
+    private async deliverNotification(
+        message: EventSubNotification
+    ): Promise<void> {
+        try {
+            await this.options.onNotification(message);
+        } catch {
+            if (!this.stopped) {
+                this.report(new EventSubConnectionError(
+                    "notification_delivery_failed",
+                    "Could not deliver EventSub notification."
+                ));
+            }
         }
     }
 
@@ -609,17 +652,17 @@ export class EventSubClient {
 
         connection.keepaliveTimer = setTimeout(
             () => {
-                this.report(
-                    new Error(
-                        "EventSub keepalive timeout."
-                    )
-                );
+                if (!this.isCurrent(connection)) return;
+                this.report(new EventSubConnectionError(
+                    "keepalive_timeout",
+                    "EventSub keepalive timeout."
+                ));
 
                 connection.socket.terminate();
             },
             connection.keepaliveSeconds *
             1000 +
-            5000
+            KEEPALIVE_GRACE_MS
         );
     }
 
@@ -666,12 +709,19 @@ export class EventSubClient {
             candidate.socket.terminate();
         }
 
-        if (
-            !this.stopped &&
-            this.active?.socket.readyState === WebSocket.OPEN
-        ) {
+        if (this.stopped) return;
+
+        if (this.active?.socket.readyState === WebSocket.OPEN) {
             this.setState("connected");
+        } else if (!this.active) {
+            this.retryAfterClose();
         }
+    }
+
+    private retryAfterClose(): void {
+        const retryAfterMs = this.pendingRetryAfterMs;
+        this.pendingRetryAfterMs = 0;
+        this.scheduleRetry(retryAfterMs);
     }
 
     private scheduleRetry(
@@ -680,14 +730,15 @@ export class EventSubClient {
         if (
             this.stopped ||
             this.retryTimer ||
-            this.active
+            this.active ||
+            this.candidate
         ) {
             return;
         }
 
         if (this.attempts >= MAX_RETRY_ATTEMPTS) {
             this.stopped = true;
-            this.setState("retry_exhausted");
+            this.setState("retry_exhausted", retryAfterMs);
             return;
         }
 

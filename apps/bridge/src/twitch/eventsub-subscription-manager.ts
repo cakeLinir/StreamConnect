@@ -11,15 +11,12 @@ import {
     TwitchOAuthClient
 } from "../auth/twitch-oauth-client.js";
 
+import { TwitchTokenLifecycle } from "../auth/twitch-token-lifecycle.js";
+
 const SUBSCRIPTION_URL =
     "https://api.twitch.tv/helix/eventsub/subscriptions";
 
-const TOKEN_REVOKE_URL =
-    "https://id.twitch.tv/oauth2/revoke";
-
 const REQUIRED_SCOPE = "user:read:chat";
-const TOKEN_REFRESH_MARGIN_MS = 60_000;
-const PRECONNECT_TOKEN_MARGIN_MS = 20_000;
 const REQUEST_TIMEOUT_MS = 10_000;
 const SUBSCRIPTION_REQUEST_TIMEOUT_MS = 8_000;
 
@@ -27,6 +24,7 @@ export interface EventSubSubscriptionManagerOptions {
     clientId: string;
     tokens: TwitchTokenStore;
     oauth: TwitchOAuthClient;
+    lifecycle?: TwitchTokenLifecycle;
     fetchImpl?: typeof fetch;
     onError?: (failure: EventSubSubscriptionFailure) => void;
 }
@@ -55,6 +53,10 @@ export interface SubscriptionRegistration {
     sessionId: string;
 }
 
+interface StoredRegistration extends SubscriptionRegistration {
+    authorizationId: string | undefined;
+}
+
 interface TwitchSubscriptionResponse {
     data: Array<{
         id: string;
@@ -62,43 +64,6 @@ interface TwitchSubscriptionResponse {
         type: string;
         version: string;
     }>;
-}
-
-function sanitizeErrorMessage(value: string): string {
-    return value
-        .replace(/[\u0000-\u001f\u007f]+/g, " ")
-        .replace(/https?:\/\/\S+/gi, "[url]")
-        .replace(
-            /\b(access[_-]?token|refresh[_-]?token|client[_-]?secret|code)\s*[:=]\s*["']?[^,\s"']+/gi,
-            "$1=[redacted]"
-        )
-        .replace(/\s+/g, " ")
-        .trim()
-        .slice(0, 240);
-}
-
-async function readTwitchErrorMessage(
-    response: Response
-): Promise<string> {
-    const body = await response.text();
-    if (!body) return "Twitch returned an empty error response.";
-
-    try {
-        const parsed: unknown = JSON.parse(body);
-        if (
-            typeof parsed === "object" &&
-            parsed !== null &&
-            "message" in parsed &&
-            typeof parsed.message === "string"
-        ) {
-            return sanitizeErrorMessage(parsed.message);
-        }
-    } catch {
-        return sanitizeErrorMessage(body) ||
-            "Twitch returned an unreadable error response.";
-    }
-
-    return "Twitch returned an error response without a message.";
 }
 
 function getRateLimitRetryDelayMs(
@@ -155,11 +120,7 @@ export class EventSubSubscriptionManager {
     private readonly controller =
         new AbortController();
 
-    private readonly refreshOperations =
-        new Map<
-            string,
-            Promise<TwitchTokenRecord>
-        >();
+    private readonly lifecycle: TwitchTokenLifecycle;
 
     private readonly registrationOperations =
         new Map<
@@ -168,10 +129,9 @@ export class EventSubSubscriptionManager {
         >();
 
     private readonly registrations =
-        new Map<string, SubscriptionRegistration>();
+        new Map<string, StoredRegistration>();
 
-    private readonly invalidatedTwitchUserIds =
-        new Set<string>();
+    private readonly disconnectingGrants = new Map<string, string | undefined>();
 
     private readonly disconnectOperations =
         new Map<string, Promise<void>>();
@@ -193,6 +153,12 @@ export class EventSubSubscriptionManager {
         }
 
         this.options = options;
+        this.lifecycle = options.lifecycle ?? new TwitchTokenLifecycle({
+            tokens: options.tokens,
+            oauth: options.oauth,
+            clientId: options.clientId,
+            requiredScopes: [REQUIRED_SCOPE]
+        });
         this.request = options.fetchImpl ?? fetch;
     }
 
@@ -213,12 +179,7 @@ export class EventSubSubscriptionManager {
             error instanceof TwitchSubscriptionHttpError
                 ? error
                 : null;
-        const message = sanitizeErrorMessage(
-            httpError?.safeMessage ??
-            (error instanceof Error
-                ? error.message
-                : "Unknown subscription error.")
-        );
+        const message = httpError?.safeMessage ?? "Twitch subscription request did not complete.";
         const httpStatus = httpError?.httpStatus ?? null;
 
         const category: EventSubSubscriptionFailure["category"] =
@@ -255,179 +216,15 @@ export class EventSubSubscriptionManager {
         }
     }
 
-    private async refreshToken(
-        streamerId: string,
-        record: TwitchTokenRecord
-    ): Promise<TwitchTokenRecord> {
-        this.requireOpen();
-
-        const existing =
-            this.refreshOperations.get(streamerId);
-
-        if (existing) {
-            return existing;
-        }
-
-        const operation = (async () => {
-            const refreshed =
-                await this.options.oauth.refreshTokens(
-                    record.refreshToken
-                );
-
-            this.requireOpen();
-
-            if (
-                !refreshed.scopes.includes(
-                    REQUIRED_SCOPE
-                )
-            ) {
-                throw new Error(
-                    "Refreshed token lacks user:read:chat."
-                );
-            }
-
-            const validated =
-                await this.options.oauth.validateToken(
-                    refreshed.accessToken
-                );
-
-            this.requireOpen();
-
-            if (
-                validated.userId !==
-                record.twitchUserId
-            ) {
-                throw new Error(
-                    "Refreshed token belongs to another Twitch user."
-                );
-            }
-
-            if (
-                !validated.scopes.includes(
-                    REQUIRED_SCOPE
-                )
-            ) {
-                throw new Error(
-                    "Validated token lacks user:read:chat."
-                );
-            }
-
-            const now = Date.now();
-
-            const updated: TwitchTokenRecord = {
-                ...record,
-
-                twitchLogin:
-                    validated.login,
-
-                accessToken:
-                    refreshed.accessToken,
-
-                refreshToken:
-                    refreshed.refreshToken,
-
-                scopes:
-                    validated.scopes,
-
-                expiresAt:
-                    new Date(
-                        now +
-                        validated.expiresIn * 1000
-                    ).toISOString(),
-
-                updatedAt:
-                    new Date(now).toISOString()
-            };
-
-            this.requireOpen();
-
-            await this.options.tokens.save(
-                updated
-            );
-
-            this.requireOpen();
-
-            return updated;
-        })();
-
-        this.refreshOperations.set(
-            streamerId,
-            operation
-        );
-
-        try {
-            return await operation;
-        } finally {
-            if (
-                this.refreshOperations.get(
-                    streamerId
-                ) === operation
-            ) {
-                this.refreshOperations.delete(
-                    streamerId
-                );
-            }
-        }
-    }
-
-    private async getValidToken(
-        streamerId: string,
-        refreshMarginMs = TOKEN_REFRESH_MARGIN_MS
-    ): Promise<TwitchTokenRecord> {
-        this.requireOpen();
-
-        const pending =
-            this.refreshOperations.get(
-                streamerId
-            );
-
-        if (pending) {
-            return pending;
-        }
-
-        const record =
-            this.options.tokens.get(
-                streamerId
-            );
-
-        if (!record) {
-            throw new Error(
-                `No Twitch token for streamer: ${streamerId}`
-            );
-        }
-
-        if (
-            !record.scopes.includes(
-                REQUIRED_SCOPE
-            )
-        ) {
-            throw new Error(
-                `Streamer ${streamerId} has not granted ${REQUIRED_SCOPE}.`
-            );
-        }
-
-        const expiresAt =
-            Date.parse(record.expiresAt);
-
-        if (
-            !Number.isFinite(expiresAt) ||
-            expiresAt - Date.now() <= refreshMarginMs
-        ) {
-            return this.refreshToken(
-                streamerId,
-                record
-            );
-        }
-
-        return record;
+    private isAuthorized(record: TwitchTokenRecord): boolean {
+        return record.scopes.includes(REQUIRED_SCOPE) && this.lifecycle.isAuthorized(record) &&
+            (!this.disconnectingGrants.has(record.twitchUserId) ||
+                this.disconnectingGrants.get(record.twitchUserId) !== record.authorizationId);
     }
 
     async prepareAccount(streamerId: string): Promise<void> {
-        await this.getValidToken(
-            streamerId,
-            TOKEN_REFRESH_MARGIN_MS +
-                PRECONNECT_TOKEN_MARGIN_MS
-        );
+        this.requireOpen();
+        await this.lifecycle.getToken(streamerId);
     }
 
     private async createSubscription(
@@ -485,7 +282,7 @@ export class EventSubSubscriptionManager {
         this.requireOpen();
 
         if (response.status !== 202) {
-            const message = await readTwitchErrorMessage(response);
+            const message = "Twitch rejected the subscription request.";
             if (response.status === 401) {
                 throw new SubscriptionUnauthorizedError(
                     response.status,
@@ -545,7 +342,7 @@ export class EventSubSubscriptionManager {
         sessionId: string
     ): Promise<SubscriptionRegistration> {
         let record =
-            await this.getValidToken(
+            await this.lifecycle.getToken(
                 streamerId
             );
 
@@ -567,24 +364,31 @@ export class EventSubSubscriptionManager {
 
             this.requireOpen();
 
-            // Retry only once after a forced refresh.
-            record = await this.refreshToken(
-                streamerId,
-                record
-            );
-
-            subscriptionId =
-                await this.createSubscription(
-                    sessionId,
-                    record
-                );
+            // Retry only once with replacement credentials.
+            const replacement = await this.lifecycle.getToken(streamerId, record);
+            if (replacement.accessToken === record.accessToken &&
+                replacement.refreshToken === record.refreshToken) {
+                this.lifecycle.deferAfterRepeatedUnauthorized(record);
+                throw error;
+            }
+            record = replacement;
+            try {
+                subscriptionId = await this.createSubscription(sessionId, record);
+            } catch (retryError) {
+                if (retryError instanceof SubscriptionUnauthorizedError) {
+                    this.lifecycle.deferAfterRepeatedUnauthorized(record);
+                }
+                throw retryError;
+            }
         }
 
         this.requireOpen();
         const currentSessionId =
             this.sessionIds.get(streamerId);
+        const current = this.options.tokens.get(streamerId);
         if (
-            this.invalidatedTwitchUserIds.has(record.twitchUserId) ||
+            !current || current.authorizationId !== record.authorizationId ||
+            !this.isAuthorized(current) ||
             (
                 currentSessionId !== undefined &&
                 currentSessionId !== sessionId
@@ -604,27 +408,22 @@ export class EventSubSubscriptionManager {
         }
 
         const registration:
-            SubscriptionRegistration = {
+            StoredRegistration = {
             streamerId,
 
             twitchUserId:
                 record.twitchUserId,
 
             subscriptionId,
-            sessionId
+            sessionId,
+            authorizationId: record.authorizationId
         };
 
         this.registrations.set(
             streamerId,
             registration
         );
-        this.invalidatedTwitchUserIds.delete(
-            record.twitchUserId
-        );
-
-        return {
-            ...registration
-        };
+        return this.publicRegistration(registration);
     }
 
     async registerStreamer(
@@ -650,9 +449,7 @@ export class EventSubSubscriptionManager {
         if (
             existing?.sessionId === sessionId
         ) {
-            return {
-                ...existing
-            };
+            return this.publicRegistration(existing);
         }
 
         const operationKey =
@@ -703,13 +500,9 @@ export class EventSubSubscriptionManager {
         }
     }
 
-    async onAccountLinked(streamerId: string): Promise<void> {
-        this.requireOpen();
-
-        const sessionId = this.sessionIds.get(streamerId);
-        if (!sessionId) return;
-
-        await this.registerStreamer(streamerId, sessionId);
+    private publicRegistration(registration: StoredRegistration): SubscriptionRegistration {
+        const { streamerId, twitchUserId, subscriptionId, sessionId } = registration;
+        return { streamerId, twitchUserId, subscriptionId, sessionId };
     }
 
     async handleRevocation(
@@ -733,19 +526,11 @@ export class EventSubSubscriptionManager {
 
         this.registrations.delete(registration.streamerId);
 
+        const record = this.options.tokens.get(streamerId);
+        if (!record || record.authorizationId !== registration.authorizationId) return null;
+
         if (status === "authorization_revoked") {
-            this.invalidatedTwitchUserIds.add(
-                registration.twitchUserId
-            );
-            await this.waitForAccountOperations(
-                registration.streamerId
-            );
-            this.requireOpen();
-            try {
-                await this.options.tokens.delete(registration.streamerId);
-            } catch (error) {
-                this.report(registration.streamerId, error);
-            }
+            if (!await this.lifecycle.revoke(record)) return null;
             this.sessionIds.delete(streamerId);
             return {
                 twitchUserId: registration.twitchUserId,
@@ -776,12 +561,7 @@ export class EventSubSubscriptionManager {
         const record = streamerId
             ? this.options.tokens.get(streamerId)
             : null;
-        const authorized = Boolean(
-            record &&
-            !this.invalidatedTwitchUserIds.has(twitchUserId) &&
-            record.scopes.includes(REQUIRED_SCOPE) &&
-            Date.parse(record.expiresAt) > Date.now()
-        );
+        const authorized = Boolean(record && this.isAuthorized(record));
         const registration = streamerId
             ? this.registrations.get(streamerId)
             : undefined;
@@ -793,6 +573,7 @@ export class EventSubSubscriptionManager {
                 eventSubConnected &&
                 streamerId !== undefined &&
                 registration &&
+                registration.authorizationId === record?.authorizationId &&
                 registration.sessionId ===
                 this.sessionIds.get(streamerId)
             )
@@ -810,10 +591,7 @@ export class EventSubSubscriptionManager {
             .filter((record): record is TwitchTokenRecord =>
                 record !== null &&
                 /^[0-9]+$/.test(record.twitchUserId) &&
-                !this.invalidatedTwitchUserIds.has(
-                    record.twitchUserId
-                ) &&
-                record.scopes.includes(REQUIRED_SCOPE)
+                this.isAuthorized(record)
             )
             .map(record => ({
                 streamerId: record.streamerId,
@@ -833,8 +611,7 @@ export class EventSubSubscriptionManager {
         if (
             !record ||
             !/^[0-9]+$/.test(record.twitchUserId) ||
-            !record.scopes.includes(REQUIRED_SCOPE) ||
-            this.invalidatedTwitchUserIds.has(record.twitchUserId)
+            !this.isAuthorized(record)
         ) {
             return null;
         }
@@ -848,19 +625,7 @@ export class EventSubSubscriptionManager {
     getAuthorizedTwitchUserIds(): string[] {
         this.requireOpen();
 
-        const now = Date.now();
-        return this.options.tokens.listStreamerIds()
-            .map(streamerId => this.options.tokens.get(streamerId))
-            .filter((record): record is TwitchTokenRecord =>
-                record !== null &&
-                /^[0-9]+$/.test(record.twitchUserId) &&
-                !this.invalidatedTwitchUserIds.has(
-                    record.twitchUserId
-                ) &&
-                record.scopes.includes(REQUIRED_SCOPE) &&
-                Date.parse(record.expiresAt) > now
-            )
-            .map(record => record.twitchUserId);
+        return this.getAuthorizedAccounts().map(record => record.twitchUserId);
     }
 
     isSubscriptionActive(
@@ -888,12 +653,9 @@ export class EventSubSubscriptionManager {
 
         return Boolean(
             record &&
-            !this.invalidatedTwitchUserIds.has(
-                registration.twitchUserId
-            ) &&
             record.twitchUserId === registration.twitchUserId &&
-            record.scopes.includes(REQUIRED_SCOPE) &&
-            Date.parse(record.expiresAt) > Date.now()
+            record.authorizationId === registration.authorizationId &&
+            this.isAuthorized(record)
         );
     }
 
@@ -937,11 +699,12 @@ export class EventSubSubscriptionManager {
                     this.sessionIds.delete(id);
                 }
             }
-            this.invalidatedTwitchUserIds.add(twitchUserId);
             return;
         }
 
-        this.invalidatedTwitchUserIds.add(twitchUserId);
+        const original = this.options.tokens.get(streamerId);
+        if (!original) return;
+        this.disconnectingGrants.set(twitchUserId, original.authorizationId);
         await this.waitForAccountOperations(streamerId);
         this.requireOpen();
 
@@ -952,6 +715,7 @@ export class EventSubSubscriptionManager {
             return;
         }
 
+        if (record.authorizationId !== original.authorizationId) return;
         const registration = this.registrations.get(streamerId);
         const errors: unknown[] = [];
         let currentRecord = record;
@@ -960,7 +724,8 @@ export class EventSubSubscriptionManager {
             try {
                 currentRecord = await this.deleteSubscription(
                     registration.subscriptionId,
-                    record
+                    record,
+                    true
                 );
             } catch (error) {
                 errors.push(error);
@@ -975,13 +740,14 @@ export class EventSubSubscriptionManager {
             errors.push(error);
         }
 
-        this.registrations.delete(streamerId);
-        this.sessionIds.delete(streamerId);
-
         try {
-            await this.options.tokens.delete(streamerId);
+            await this.lifecycle.revoke(original, "disconnected_by_user");
         } catch (error) {
             errors.push(error);
+        }
+        if (this.registrations.get(streamerId) === registration) {
+            this.registrations.delete(streamerId);
+            this.sessionIds.delete(streamerId);
         }
 
         if (errors.length > 0) {
@@ -994,7 +760,8 @@ export class EventSubSubscriptionManager {
 
     private async deleteSubscription(
         subscriptionId: string,
-        record: TwitchTokenRecord
+        record: TwitchTokenRecord,
+        allowRefresh = false
     ): Promise<TwitchTokenRecord> {
         const url = new URL(SUBSCRIPTION_URL);
         url.searchParams.set("id", subscriptionId);
@@ -1017,11 +784,11 @@ export class EventSubSubscriptionManager {
 
         let response = await perform(current.accessToken);
 
-        if (response.status === 401) {
-            current = await this.refreshToken(
-                record.streamerId,
-                record
-            );
+        if (response.status === 401 && allowRefresh) {
+            current = await this.lifecycle.getToken(record.streamerId, record);
+            if (current.authorizationId !== record.authorizationId) {
+                throw new Error("Twitch chat authorization changed during disconnect.");
+            }
             response = await perform(current.accessToken);
         }
 
@@ -1039,9 +806,7 @@ export class EventSubSubscriptionManager {
     private async waitForAccountOperations(
         streamerId: string
     ): Promise<void> {
-        const pending: Promise<unknown>[] = [];
-        const refresh = this.refreshOperations.get(streamerId);
-        if (refresh) pending.push(refresh);
+        const pending: Promise<unknown>[] = [this.lifecycle.settle(streamerId)];
 
         for (const [key, operation] of this.registrationOperations) {
             const parts: unknown = JSON.parse(key);
@@ -1070,7 +835,7 @@ export class EventSubSubscriptionManager {
         }
 
         const record = this.options.tokens.get(streamerId);
-        if (!record) {
+        if (!record || !this.isAuthorized(record)) {
             throw new Error(
                 "Twitch account is no longer authorized."
             );
@@ -1080,7 +845,7 @@ export class EventSubSubscriptionManager {
             this.registrations.get(streamerId);
 
         if (handover) {
-            if (!registration) {
+            if (!registration || registration.authorizationId !== record.authorizationId) {
                 throw new Error(
                     "Cannot hand over a session without an active subscription."
                 );
@@ -1103,11 +868,7 @@ export class EventSubSubscriptionManager {
         SubscriptionRegistration[] {
         return [
             ...this.registrations.values()
-        ].map(
-            registration => ({
-                ...registration
-            })
-        );
+        ].map(registration => this.publicRegistration(registration));
     }
 
     close(): Promise<void> {
@@ -1123,7 +884,7 @@ export class EventSubSubscriptionManager {
         this.closePromise = (async () => {
             await Promise.allSettled([
                 ...this.registrationOperations.values(),
-                ...this.refreshOperations.values()
+                this.lifecycle.close()
             ]);
 
             this.registrations.clear();

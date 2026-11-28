@@ -52,7 +52,8 @@ function envelope(type, payload) {
 
 function session(
     id,
-    reconnectUrl = null
+    reconnectUrl = null,
+    keepaliveSeconds = 30
 ) {
     return {
         id,
@@ -60,7 +61,7 @@ function session(
         connected_at:
             new Date().toISOString(),
 
-        keepalive_timeout_seconds: 30,
+        keepalive_timeout_seconds: keepaliveSeconds,
 
         reconnect_url: reconnectUrl
     };
@@ -149,6 +150,10 @@ async function run() {
     const revocations = [];
     const errors = [];
     const connectionStates = [];
+    let rejectDelivery;
+    const pendingDelivery = new Promise((_, reject) => {
+        rejectDelivery = reject;
+    });
 
     const client = new EventSubClient({
         url: main.url,
@@ -165,6 +170,9 @@ async function run() {
 
         onNotification: msg => {
             notifications.push(msg);
+            if (msg.payload.event.text === "Awaiting Gateway ACK") {
+                return pendingDelivery;
+            }
         },
 
         onRevocation: msg => {
@@ -323,6 +331,15 @@ async function run() {
             "PASS: Untrusted reconnect URL is rejected without closing active session"
         );
 
+        send(main.sockets[0], "notification", {
+            subscription: sub,
+            event: { text: "Awaiting Gateway ACK" }
+        });
+        await until(
+            () => notifications.length === 2,
+            "Gateway delivery begins"
+        );
+
         send(
             main.sockets[0],
             "session_reconnect",
@@ -342,6 +359,15 @@ async function run() {
         assert.equal(
             main.sockets[0].readyState,
             1
+        );
+
+        send(main.sockets[0], "notification", {
+            subscription: sub,
+            event: { text: "Old socket still active" }
+        });
+        await until(
+            () => notifications.length === 3,
+            "old socket delivers through handover while Gateway ACK is pending"
         );
 
         send(
@@ -376,6 +402,17 @@ async function run() {
 
         console.log(
             "PASS: Planned handover preserves old session until new welcome"
+        );
+
+        rejectDelivery(new Error("test Gateway failure"));
+        await until(
+            () => errors.includes("Could not deliver EventSub notification."),
+            "failed Gateway delivery is reported"
+        );
+        assert.equal(other.sockets[0].readyState, 1);
+        assert.equal(client.isConnected(), true);
+        console.log(
+            "PASS: Pending and failed Gateway deliveries leave EventSub transport operational"
         );
 
         other.sockets[0].terminate();
@@ -418,8 +455,16 @@ async function run() {
             }
         );
 
+        send(main.sockets[1], "notification", {
+            subscription: sub,
+            event: { text: "After reconnect" }
+        });
+        await until(
+            () => notifications.at(-1)?.payload.event.text === "After reconnect",
+            "notification after reconnect"
+        );
         console.log(
-            "PASS: Unexpected disconnect reconnects with a new session"
+            "PASS: Unexpected disconnect reconnects and delivers messages on a new session"
         );
 
         main.sockets[1].send(
@@ -541,9 +586,6 @@ async function run() {
             await rateLimitServer.close();
         }
 
-        console.log(
-            "\nHKC EventSub session integration: 10/10 PASS"
-        );
     } finally {
         client.stop();
 
@@ -553,3 +595,67 @@ async function run() {
 }
 
 await run();
+
+const heartbeatServer = await makeServer();
+const handoverServer = await makeServer();
+const heartbeatErrors = [];
+const heartbeatWelcomes = [];
+const heartbeatClient = new EventSubClient({
+    url: heartbeatServer.url,
+    onWelcome(sessionId, handover) {
+        heartbeatWelcomes.push({ sessionId, handover });
+    },
+    onNotification() {},
+    onRevocation() {},
+    onError(error) {
+        heartbeatErrors.push(error);
+    }
+});
+
+try {
+    heartbeatClient.start();
+    await until(() => heartbeatServer.sockets.length === 1, "heartbeat socket");
+    const socket = heartbeatServer.sockets[0];
+    send(socket, "session_welcome", { session: session("heartbeat", null, 1) });
+    await until(() => heartbeatClient.isConnected(), "heartbeat welcome");
+
+    await sleep(1000);
+    send(socket, "session_keepalive", {});
+    await sleep(1100);
+    assert.equal(heartbeatClient.isConnected(), true);
+    let pong = false;
+    socket.once("pong", () => {
+        pong = true;
+    });
+    socket.ping();
+    await until(() => pong, "WebSocket client responds to Ping with Pong");
+    await until(
+        () => heartbeatErrors.some(error => error.reason === "keepalive_timeout"),
+        "Ping cannot reset EventSub keepalive deadline",
+        1500
+    );
+    await until(() => heartbeatServer.sockets.length === 2, "recovery after keepalive timeout");
+    console.log("PASS: Keepalive resets the deadline and WebSocket Ping cannot mask a stalled EventSub stream");
+
+    const recoveredSocket = heartbeatServer.sockets[1];
+    send(recoveredSocket, "session_welcome", { session: session("recovered") });
+    await until(() => heartbeatClient.isConnected(), "heartbeat recovery");
+    send(recoveredSocket, "session_reconnect", {
+        session: session("recovered", handoverServer.url)
+    });
+    await until(() => handoverServer.sockets.length === 1, "handover candidate");
+
+    recoveredSocket.terminate();
+    await until(() => !heartbeatClient.isConnected(), "old socket loss before candidate welcome");
+    send(handoverServer.sockets[0], "session_welcome", { session: session("handover") });
+    await until(() => heartbeatClient.isConnected(), "candidate completes handover");
+    assert.deepEqual(heartbeatWelcomes.at(-1), { sessionId: "handover", handover: true });
+    assert.equal(heartbeatServer.sockets.length, 2);
+    console.log("PASS: An in-progress Twitch handover survives early closure of the old socket");
+} finally {
+    heartbeatClient.stop();
+    await handoverServer.close();
+    await heartbeatServer.close();
+}
+
+console.log("\nHKC EventSub session integration: 13/13 PASS");

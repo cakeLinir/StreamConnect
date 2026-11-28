@@ -14,6 +14,10 @@ import type {
 } from "./eventsub-subscription-manager.js";
 
 const MAX_CONCURRENT_STARTS = 2;
+const MAX_RECOVERY_ATTEMPTS = 3;
+const RECOVERY_DELAY_MS = 5000;
+const STATUS_REPORT_INTERVAL_MS = 5 * 60 * 1000;
+const MAX_TIMER_DELAY_MS = 2_147_000_000;
 
 export type EventSubAccountStatus =
     | "authorized_not_connected"
@@ -33,6 +37,10 @@ export interface EventSubAccountSnapshot {
     streamerId: string;
     twitchUserId: string;
     status: EventSubAccountStatus;
+    lastEventAt: string | null;
+    authorizationRequiredReason: string | null;
+    connected: boolean;
+    timestamp: string;
 }
 
 export interface EventSubConnectionManagerOptions {
@@ -49,6 +57,7 @@ export interface EventSubConnectionManagerOptions {
     onAuthorizationRevoked?(
         twitchUserId: string
     ): Promise<void> | void;
+    onStatusChange?(snapshot: EventSubAccountSnapshot): void;
     onError?(
         streamerId: string,
         twitchUserId: string,
@@ -56,10 +65,13 @@ export interface EventSubConnectionManagerOptions {
     ): void;
 }
 
-interface ManagedAccount extends EventSubAccountSnapshot {
+interface ManagedAccount extends Omit<EventSubAccountSnapshot, "connected" | "timestamp"> {
     client: EventSubClientLike | null;
     startPending: boolean;
+    generation: number;
     subscriptionFailed: boolean;
+    recoveryAttempts: number;
+    recoveryTimer: ReturnType<typeof setTimeout> | null;
 }
 
 export class EventSubConnectionManager {
@@ -72,9 +84,17 @@ export class EventSubConnectionManager {
 
     private concurrentStarts = 0;
     private closed = false;
+    private readonly statusTimer: ReturnType<typeof setInterval> | null;
 
     constructor(options: EventSubConnectionManagerOptions) {
         this.options = options;
+        this.statusTimer = options.onStatusChange
+            ? setInterval(() => {
+                for (const account of this.entries.values()) {
+                    this.reportStatus(account);
+                }
+            }, STATUS_REPORT_INTERVAL_MS).unref()
+            : null;
     }
 
     private requireOpen(): void {
@@ -117,26 +137,52 @@ export class EventSubConnectionManager {
                 account.status === "connecting" ||
                 account.status === "connected" ||
                 account.status === "reconnecting" ||
+                account.startPending ||
+                account.recoveryTimer !== null ||
                 this.pendingStarts.includes(account)
             ) {
                 return;
             }
 
-            account.status = "authorized_not_connected";
+            if (account.status === "revoked") {
+                account.recoveryAttempts = 0;
+                account.authorizationRequiredReason = null;
+            }
+            this.setStatus(account, "authorized_not_connected");
             account.subscriptionFailed = false;
         } else {
             account = {
                 ...identity,
                 status: "authorized_not_connected",
+                lastEventAt: null,
+                authorizationRequiredReason: null,
                 client: null,
                 startPending: false,
-                subscriptionFailed: false
+                generation: 0,
+                subscriptionFailed: false,
+                recoveryAttempts: 0,
+                recoveryTimer: null
             };
             this.entries.set(identity.twitchUserId, account);
         }
 
         this.pendingStarts.push(account);
         this.pumpStarts();
+    }
+
+    restartAccount(streamerId: string): void {
+        this.requireOpen();
+
+        const identity = this.options.subscriptions.getAccountIdentity(streamerId);
+        const account = identity && this.entries.get(identity.twitchUserId);
+        if (account?.streamerId === streamerId) {
+            this.stopAccount(account);
+            account.authorizationRequiredReason = null;
+            account.recoveryAttempts = 0;
+            this.setStatus(account, "authorized_not_connected");
+        }
+
+        this.ensureAccount(streamerId);
     }
 
     private pumpStarts(): void {
@@ -154,14 +200,20 @@ export class EventSubConnectionManager {
             }
 
             account.startPending = true;
-            account.status = "connecting";
             this.concurrentStarts++;
+            const generation = ++account.generation;
+            this.setStatus(account, "connecting");
 
-            void this.startAccount(account);
+            void this.startAccount(account, generation);
         }
     }
 
-    private async startAccount(account: ManagedAccount): Promise<void> {
+    private async startAccount(
+        account: ManagedAccount,
+        generation: number
+    ): Promise<void> {
+        if (generation !== account.generation) return;
+
         try {
             await this.options.subscriptions.prepareAccount(
                 account.streamerId
@@ -169,37 +221,41 @@ export class EventSubConnectionManager {
 
             if (
                 this.closed ||
-                this.entries.get(account.twitchUserId) !== account ||
+                generation !== account.generation ||
                 account.status === "revoked"
             ) {
                 return;
             }
 
-            if (!account.client) {
-                account.client = this.createClient(account);
-            }
+            account.client = this.createClient(account, generation);
             account.client.start();
         } catch (error) {
             if (
                 this.closed ||
-                this.entries.get(account.twitchUserId) !== account ||
+                generation !== account.generation ||
                 account.status === "revoked"
             ) {
                 return;
             }
 
             this.reportError(account, error);
-            account.status = "subscription_failed";
             account.subscriptionFailed = true;
+            this.setStatus(account, "subscription_failed");
             this.releaseStart(account);
+            this.scheduleRecovery(account, this.getRetryAfterMs(error));
             this.pumpStarts();
         }
     }
 
-    private createClient(account: ManagedAccount): EventSubClientLike {
+    private createClient(
+        account: ManagedAccount,
+        generation: number
+    ): EventSubClientLike {
         const thisManager = this;
+        const isCurrent = () => !this.closed && generation === account.generation;
         const options: EventSubClientOptions = {
             async onWelcome(sessionId, handover) {
+                if (!isCurrent()) return;
                 await thisManager.options.subscriptions.onSessionWelcome(
                     account.streamerId,
                     sessionId,
@@ -208,6 +264,7 @@ export class EventSubConnectionManager {
             },
             async onNotification(notification) {
                 if (
+                    !isCurrent() ||
                     !thisManager.options.subscriptions.isSubscriptionActive(
                         notification.payload.subscription.id,
                         account.streamerId
@@ -215,6 +272,7 @@ export class EventSubConnectionManager {
                 ) {
                     return;
                 }
+                thisManager.recordEvent(account);
                 await thisManager.options.onNotification(
                     account.streamerId,
                     account.twitchUserId,
@@ -222,13 +280,22 @@ export class EventSubConnectionManager {
                 );
             },
             async onRevocation(message) {
-                await thisManager.handleRevocation(account, message);
+                if (isCurrent()) {
+                    await thisManager.handleRevocation(account, generation, message);
+                }
             },
-            onStateChange(state) {
-                thisManager.handleStateChange(account, state);
+            onConnectionStateChange(connected) {
+                if (!connected && isCurrent() && account.status === "reconnecting") {
+                    thisManager.reportStatus(account);
+                }
+            },
+            onStateChange(state, retryAfterMs) {
+                if (isCurrent()) {
+                    thisManager.handleStateChange(account, state, retryAfterMs);
+                }
             },
             onError(error) {
-                thisManager.reportError(account, error);
+                if (isCurrent()) thisManager.reportError(account, error);
             }
         };
 
@@ -239,10 +306,12 @@ export class EventSubConnectionManager {
 
     private handleStateChange(
         account: ManagedAccount,
-        state: EventSubClientState
+        state: EventSubClientState,
+        retryAfterMs?: number
     ): void {
         if (
             this.closed ||
+            account.status === "revoked" ||
             this.entries.get(account.twitchUserId) !== account
         ) {
             return;
@@ -251,7 +320,8 @@ export class EventSubConnectionManager {
         if (state === "stopped") return;
 
         if (state === "connected") {
-            account.status = "connected";
+            account.recoveryAttempts = 0;
+            this.setStatus(account, "connected");
             account.subscriptionFailed = false;
             this.releaseStart(account);
             this.pumpStarts();
@@ -259,26 +329,28 @@ export class EventSubConnectionManager {
         }
 
         if (state === "connecting") {
-            account.status = "connecting";
+            this.setStatus(account, "connecting");
             return;
         }
 
         if (state === "reconnecting") {
-            account.status = "reconnecting";
+            this.setStatus(account, "reconnecting");
             this.releaseStart(account);
             this.pumpStarts();
             return;
         }
 
-        account.status = account.subscriptionFailed
+        this.setStatus(account, account.subscriptionFailed
             ? "subscription_failed"
-            : "authorized_not_connected";
+            : "authorized_not_connected");
         this.releaseStart(account);
+        this.scheduleRecovery(account, retryAfterMs);
         this.pumpStarts();
     }
 
     private async handleRevocation(
         account: ManagedAccount,
+        generation: number,
         message: EventSubRevocation
     ): Promise<void> {
         const result =
@@ -288,22 +360,89 @@ export class EventSubConnectionManager {
                 message.payload.subscription.status
             );
 
-        if (!result) return;
+        if (!result || generation !== account.generation) return;
 
+        this.recordEvent(account);
         if (result.authorizationRevoked) {
-            account.status = "revoked";
+            this.markAuthorizationRequired(
+                account.twitchUserId,
+                "authorization_revoked"
+            );
         } else {
-            account.status = "subscription_failed";
+            this.stopAccount(account);
+            this.setStatus(account, "subscription_failed");
+            this.pumpStarts();
         }
-
-        account.client?.stop();
-        this.releaseStart(account);
-        this.pumpStarts();
 
         if (result.authorizationRevoked) {
             await this.options.onAuthorizationRevoked?.(
                 result.twitchUserId
             );
+        }
+    }
+
+    private getRetryAfterMs(error: unknown): number {
+        return typeof error === "object" &&
+            error !== null &&
+            "retryAfterMs" in error &&
+            typeof error.retryAfterMs === "number" &&
+            Number.isFinite(error.retryAfterMs)
+            ? error.retryAfterMs
+            : 0;
+    }
+
+    private scheduleRecovery(account: ManagedAccount, retryAfterMs = 0): void {
+        if (
+            this.closed ||
+            account.recoveryTimer ||
+            account.status === "revoked" ||
+            account.recoveryAttempts >= MAX_RECOVERY_ATTEMPTS
+        ) {
+            return;
+        }
+
+        const delay = Math.min(MAX_TIMER_DELAY_MS, Math.max(
+            RECOVERY_DELAY_MS * 3 ** account.recoveryAttempts++,
+            retryAfterMs
+        ));
+
+        account.recoveryTimer = setTimeout(() => {
+            account.recoveryTimer = null;
+            if (this.closed || account.status === "revoked") return;
+            this.pendingStarts.push(account);
+            this.pumpStarts();
+        }, delay).unref();
+    }
+
+    private setStatus(account: ManagedAccount, status: EventSubAccountStatus): void {
+        if (account.status === status) return;
+        account.status = status;
+        this.reportStatus(account);
+    }
+
+    private recordEvent(account: ManagedAccount): void {
+        const first = account.lastEventAt === null;
+        account.lastEventAt = new Date().toISOString();
+        if (first) this.reportStatus(account);
+    }
+
+    private snapshot(account: ManagedAccount): EventSubAccountSnapshot {
+        return {
+            streamerId: account.streamerId,
+            twitchUserId: account.twitchUserId,
+            status: account.status,
+            lastEventAt: account.lastEventAt,
+            authorizationRequiredReason: account.authorizationRequiredReason,
+            connected: account.client?.isConnected() === true,
+            timestamp: new Date().toISOString()
+        };
+    }
+
+    private reportStatus(account: ManagedAccount): void {
+        try {
+            this.options.onStatusChange?.(this.snapshot(account));
+        } catch {
+            // Diagnostics must not interrupt another account's connection.
         }
     }
 
@@ -332,7 +471,7 @@ export class EventSubConnectionManager {
 
         account.subscriptionFailed = true;
         if (account.status !== "connected") {
-            account.status = "subscription_failed";
+            this.setStatus(account, "subscription_failed");
         }
     }
 
@@ -348,11 +487,7 @@ export class EventSubConnectionManager {
     }
 
     getSnapshot(): EventSubAccountSnapshot[] {
-        return [...this.entries.values()].map(account => ({
-            streamerId: account.streamerId,
-            twitchUserId: account.twitchUserId,
-            status: account.status
-        }));
+        return [...this.entries.values()].map(account => this.snapshot(account));
     }
 
     getChatStatus(twitchUserId: string): {
@@ -362,9 +497,18 @@ export class EventSubConnectionManager {
         const account = this.entries.get(twitchUserId);
         return this.options.subscriptions.getChatStatus(
             twitchUserId,
-            account?.status === "connected" &&
-                account.client?.isConnected() === true
+            account?.client?.isConnected() === true
         );
+    }
+
+    markAuthorizationRequired(twitchUserId: string, reason: string): void {
+        const account = this.entries.get(twitchUserId);
+        if (!account) return;
+
+        this.stopAccount(account);
+        account.authorizationRequiredReason = reason;
+        this.setStatus(account, "revoked");
+        this.pumpStarts();
     }
 
     async disconnectChatAuthorization(
@@ -372,13 +516,7 @@ export class EventSubConnectionManager {
     ): Promise<void> {
         this.requireOpen();
 
-        const account = this.entries.get(twitchUserId);
-        if (account) {
-            this.removePendingStart(account);
-            account.client?.stop();
-            account.status = "revoked";
-            this.releaseStart(account);
-        }
+        this.markAuthorizationRequired(twitchUserId, "disconnected_by_user");
 
         try {
             await this.options.subscriptions
@@ -386,6 +524,18 @@ export class EventSubConnectionManager {
         } finally {
             this.pumpStarts();
         }
+    }
+
+    private stopAccount(account: ManagedAccount): void {
+        account.generation++;
+        this.removePendingStart(account);
+        if (account.recoveryTimer) {
+            clearTimeout(account.recoveryTimer);
+            account.recoveryTimer = null;
+        }
+        account.client?.stop();
+        account.client = null;
+        this.releaseStart(account);
     }
 
     private removePendingStart(account: ManagedAccount): void {
@@ -405,12 +555,14 @@ export class EventSubConnectionManager {
     close(): void {
         if (this.closed) return;
         this.closed = true;
+        if (this.statusTimer) clearInterval(this.statusTimer);
         this.pendingStarts.length = 0;
 
         for (const account of this.entries.values()) {
-            account.client?.stop();
-            account.status = "authorized_not_connected";
-            account.startPending = false;
+            this.stopAccount(account);
+            if (account.status !== "revoked") {
+                this.setStatus(account, "authorized_not_connected");
+            }
         }
 
         this.concurrentStarts = 0;

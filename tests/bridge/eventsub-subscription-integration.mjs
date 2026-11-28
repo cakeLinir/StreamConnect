@@ -33,6 +33,10 @@ const { TwitchTokenStore } = await loadCompiled(
     "auth/token-store"
 );
 
+const { TwitchOAuthError } = await loadCompiled(
+    "auth/twitch-oauth-client"
+);
+
 const { EventSubSubscriptionManager } = await loadCompiled(
     "twitch/eventsub-subscription-manager"
 );
@@ -114,10 +118,16 @@ async function fixture(records = []) {
 
         async validateToken(accessToken) {
             calls.validations.push(accessToken);
+            const current = tokens.listStreamerIds().map(id => tokens.get(id)).find(
+                record => record.accessToken === accessToken
+            );
+            if (current && Date.parse(current.expiresAt) <= Date.now()) {
+                throw new TwitchOAuthError("http", 401);
+            }
 
             return {
-                userId: "twitch-alice",
-                login: "login_alice",
+                userId: current?.twitchUserId ?? "twitch-alice",
+                login: current?.twitchLogin ?? "login_alice",
                 clientId: "test-client",
                 scopes: ["user:read:chat"],
                 expiresIn: 3600
@@ -221,9 +231,9 @@ test("01: Register chat subscription", async () => {
     }
 });
 
-test("02: Refresh expiring token and persist encrypted", async () => {
+test("02: Refresh expired token after validation returns 401 and persist encrypted", async () => {
     const f = await fixture([
-        tokenRecord("alice", 1000)
+        tokenRecord("alice", -1000)
     ]);
 
     try {
@@ -233,7 +243,7 @@ test("02: Refresh expiring token and persist encrypted", async () => {
         );
 
         assert.equal(f.calls.refreshes.length, 1);
-        assert.equal(f.calls.validations.length, 1);
+        assert.deepEqual(f.calls.validations, ["access-alice", "access-refreshed"]);
 
         const updated = f.tokens.get("alice");
 

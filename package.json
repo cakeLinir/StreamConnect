@@ -1,6 +1,6 @@
 {
     "name":  "hkc-streamconnect",
-    "version":  "0.1.0-beta.2.1",
+    "version":  "0.1.0-beta.2.2",
     "private":  true,
     "description":  "HKC StreamConnect - Twitch integration for 7 Days to Die",
     "workspaces":  [

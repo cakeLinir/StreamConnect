@@ -17,6 +17,8 @@ import {
     EventSubConnectionManager
 } from "./twitch/eventsub-connection-manager.js";
 
+import { EventSubConnectionError } from "./twitch/eventsub-client.js";
+
 import {
     convertEventSubChat
 } from "./twitch/chat-message-converter.js";
@@ -62,7 +64,7 @@ type LinkedAccount = {
 
 const linkedBeforeGateway: LinkedAccount[] = [];
 
-function registerLinkedAccount(account: LinkedAccount): void {
+function registerLinkedAccount(account: LinkedAccount, relink = false): void {
     if (shuttingDown) return;
     if (!gatewayRegister || !eventSubConnections) {
         linkedBeforeGateway.push(account);
@@ -84,7 +86,11 @@ function registerLinkedAccount(account: LinkedAccount): void {
     });
 
     try {
-        eventSubConnections.ensureAccount(account.streamerId);
+        if (relink) {
+            eventSubConnections.restartAccount(account.streamerId);
+        } else {
+            eventSubConnections.ensureAccount(account.streamerId);
+        }
     } catch (error) {
         console.error(
             "[Bridge] Could not start Twitch EventSub account:",
@@ -123,7 +129,14 @@ async function main(): Promise<void> {
 
     oauthRuntime = await startOAuthRuntime(
         config.oauth,
-        registerLinkedAccount
+        account => registerLinkedAccount(account, true),
+        (twitchUserId, reason) => {
+            eventSubConnections?.markAuthorizationRequired(twitchUserId, reason);
+            gatewayNotifyChatAuthorizationRevoked?.(twitchUserId);
+        },
+        streamerId => {
+            if (!shuttingDown) eventSubConnections?.ensureAccount(streamerId);
+        }
     );
 
     if (shuttingDown) {
@@ -168,6 +181,7 @@ async function main(): Promise<void> {
                 clientId: config.oauth.clientId,
                 tokens: runtime.tokens,
                 oauth: runtime.oauth,
+                lifecycle: runtime.lifecycle,
 
                 onError(failure) {
                     console.error(JSON.stringify({
@@ -231,12 +245,19 @@ async function main(): Promise<void> {
                         twitchUserId
                     );
                 },
+                onStatusChange(snapshot) {
+                    console.log(JSON.stringify({ event: "eventsub_connection_status", ...snapshot }));
+                },
                 onError(streamerId, twitchUserId, error) {
                     console.error(JSON.stringify({
                         event: "eventsub_connection_error",
                         streamerId,
                         twitchUserId,
-                        errorType: error.name
+                        errorType: error.name,
+                        ...(error instanceof EventSubConnectionError && {
+                            reason: error.reason,
+                            closeCode: error.closeCode
+                        })
                     }));
                 }
             });
@@ -272,6 +293,7 @@ async function main(): Promise<void> {
 
         if (shuttingDown) return;
 
+        runtime.lifecycle.start();
         eventSubConnections.startAuthorizedAccounts();
         console.log(
             "[Bridge] Twitch EventSub accounts starting:",

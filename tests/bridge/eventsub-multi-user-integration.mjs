@@ -7,6 +7,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { existsSync } from "node:fs";
+import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { test } from "node:test";
 
@@ -31,6 +32,9 @@ async function loadCompiled(name) {
 }
 
 const { TwitchTokenStore } = await loadCompiled("auth/token-store");
+const { TwitchOAuthError } = await loadCompiled("auth/twitch-oauth-client");
+const { TwitchTokenLifecycle } = await loadCompiled("auth/twitch-token-lifecycle");
+const { EventSubClient } = await loadCompiled("twitch/eventsub-client");
 const { EventSubSubscriptionManager } = await loadCompiled(
     "twitch/eventsub-subscription-manager"
 );
@@ -143,7 +147,7 @@ class FakeEventSubClient {
     }
 }
 
-async function createFixture(records, fetchHandler, clientFactory) {
+async function createFixture(records, fetchHandler, clientFactory, now = Date.now) {
     const directory = await mkdtemp(
         join(tmpdir(), "hkc-eventsub-multi-user-")
     );
@@ -163,7 +167,8 @@ async function createFixture(records, fetchHandler, clientFactory) {
         revocations: [],
         failures: [],
         notifications: [],
-        revokedUsers: []
+        revokedUsers: [],
+        statuses: []
     };
 
     const oauth = {
@@ -185,12 +190,16 @@ async function createFixture(records, fetchHandler, clientFactory) {
             const record = records.find(
                 item => item.streamerId === streamerId
             );
+            const expiresIn = accessToken === record.accessToken
+                ? Math.ceil((Date.parse(record.expiresAt) - now()) / 1000)
+                : 3600;
+            if (expiresIn <= 0) throw new TwitchOAuthError("http", 401);
             return {
                 userId: record.twitchUserId,
                 login: record.twitchLogin,
                 clientId: "test-client",
                 scopes: ["user:read:chat"],
-                expiresIn: 3600
+                expiresIn
             };
         },
         async revokeToken(accessToken) {
@@ -199,10 +208,18 @@ async function createFixture(records, fetchHandler, clientFactory) {
     };
 
     let connections = null;
+    const lifecycle = new TwitchTokenLifecycle({
+        clientId: "test-client",
+        requiredScopes: ["user:read:chat"],
+        tokens,
+        oauth,
+        now
+    });
     const subscriptions = new EventSubSubscriptionManager({
         clientId: "test-client",
         tokens,
         oauth,
+        lifecycle,
         fetchImpl: async (url, options) => {
             calls.requests.push({
                 url: String(url),
@@ -241,6 +258,9 @@ async function createFixture(records, fetchHandler, clientFactory) {
         },
         onAuthorizationRevoked(twitchUserId) {
             calls.revokedUsers.push(twitchUserId);
+        },
+        onStatusChange(snapshot) {
+            calls.statuses.push(snapshot);
         }
     });
 
@@ -249,6 +269,7 @@ async function createFixture(records, fetchHandler, clientFactory) {
         tokenFile,
         encryptionKey,
         tokens,
+        lifecycle,
         subscriptions,
         connections,
         clients,
@@ -257,6 +278,7 @@ async function createFixture(records, fetchHandler, clientFactory) {
         async cleanup() {
             connections.close();
             await subscriptions.close();
+            await lifecycle.close();
             await tokens.close();
             await rm(directory, {
                 recursive: true,
@@ -278,7 +300,7 @@ async function waitFor(predicate) {
 
 test("Separate sessions restore tokens, route messages, and isolate revocation", async () => {
     const records = [
-        tokenRecord("alice", "1111", 1000),
+        tokenRecord("alice", "1111", -1000),
         tokenRecord("bob", "2222")
     ];
     const f = await createFixture(records, async (_url, options) => {
@@ -331,6 +353,11 @@ test("Separate sessions restore tokens, route messages, and isolate revocation",
             ]
         );
         assert.deepEqual(f.calls.refreshes, ["refresh-alice"]);
+        assert.deepEqual(f.calls.validations.sort(), [
+            "access-alice",
+            "access-bob",
+            "access-refreshed-alice"
+        ]);
         assert.equal(f.connections.getStatus("1111"), "connected");
         assert.equal(f.connections.getStatus("2222"), "connected");
 
@@ -355,6 +382,13 @@ test("Separate sessions restore tokens, route messages, and isolate revocation",
                 ["bob", "2222", "2222"]
             ]
         );
+        const aliceStatus = f.calls.statuses.findLast(
+            status => status.twitchUserId === "1111"
+        );
+        assert.equal(aliceStatus.connected, true);
+        assert.equal(aliceStatus.status, "connected");
+        assert.ok(Date.parse(aliceStatus.lastEventAt) <= Date.parse(aliceStatus.timestamp));
+        assert.equal(aliceStatus.authorizationRequiredReason, null);
 
         await aliceClient.welcome("session-alice-handover", true);
         assert.equal(
@@ -385,6 +419,11 @@ test("Separate sessions restore tokens, route messages, and isolate revocation",
         assert.equal(f.connections.getStatus("1111"), "revoked");
         assert.equal(f.connections.getStatus("2222"), "connected");
         assert.deepEqual(f.calls.revokedUsers, ["1111"]);
+        assert.equal(
+            f.calls.statuses.findLast(status => status.twitchUserId === "1111")
+                .authorizationRequiredReason,
+            "authorization_revoked"
+        );
         assert.equal(
             f.subscriptions.isSubscriptionActive(
                 "subscription-2222",
@@ -518,7 +557,7 @@ test("A Twitch subscription failure is structured and isolated to its account", 
         await waitFor(() => f.clients.size === 2);
         await assert.rejects(
             f.clients.get("alice").welcome("session-alice"),
-            /different user created/
+            /Twitch rejected the subscription request\./
         );
         await f.clients.get("bob").welcome("session-bob");
 
@@ -531,8 +570,7 @@ test("A Twitch subscription failure is structured and isolated to its account", 
             streamerId: "alice",
             twitchUserId: "1111",
             httpStatus: 400,
-            message:
-                "The WebSocket session already has subscriptions that a different user created.",
+            message: "Twitch rejected the subscription request.",
             subscriptionType: "channel.chat.message",
             category: "validation"
         }]);
@@ -647,7 +685,7 @@ test("Four authorized users keep independent regular sessions", async () => {
 
 test("Ten users connect with per-account tokens and bounded startup concurrency", async () => {
     const records = Array.from({ length: 10 }, (_, index) =>
-        tokenRecord(`streamer-${index}`, `${2000 + index}`, index === 0 ? 1000 : 3600000)
+        tokenRecord(`streamer-${index}`, `${2000 + index}`, index === 0 ? -1000 : 3600000)
     );
     const f = await createFixture(records, async (_url, options) => {
         const body = JSON.parse(options.body);
@@ -754,5 +792,191 @@ test("A failed client start releases startup capacity for other accounts", async
         assert.equal(f.connections.getStatus("3003"), "connected");
     } finally {
         await f.cleanup();
+    }
+});
+
+test("Transient preparation honors retry delay and terminal authorization stops recovery", async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let attempts = 0;
+    let client;
+    const identity = { streamerId: "alice", twitchUserId: "1111" };
+    const connections = new EventSubConnectionManager({
+        subscriptions: {
+            getAccountIdentity: () => identity,
+            async prepareAccount() {
+                if (++attempts === 1) {
+                    throw Object.assign(new Error("Temporary Twitch outage."), {
+                        retryAfterMs: 8000
+                    });
+                }
+            },
+            async onSessionWelcome() {}
+        },
+        createClient(_, options) {
+            client = new FakeEventSubClient(options);
+            return client;
+        },
+        onNotification() {}
+    });
+
+    try {
+        connections.ensureAccount("alice");
+        await waitFor(() => connections.getStatus("1111") === "subscription_failed");
+        t.mock.timers.tick(7999);
+        assert.equal(attempts, 1);
+        t.mock.timers.tick(1);
+        await waitFor(() => client?.started === 1);
+        assert.equal(attempts, 2);
+        await client.welcome("recovered");
+        assert.equal(connections.getStatus("1111"), "connected");
+
+        client.options.onStateChange("retry_exhausted", 25000);
+        connections.markAuthorizationRequired("1111", "invalid_refresh_token");
+        t.mock.timers.tick(60000);
+        assert.equal(attempts, 2);
+        assert.equal(client.stopped, 1);
+        assert.equal(connections.getSnapshot()[0].authorizationRequiredReason, "invalid_refresh_token");
+        assert.equal(connections.getStatus("1111"), "revoked");
+    } finally {
+        connections.close();
+    }
+});
+
+test("Manual re-link replaces only the affected connection and ignores stale callbacks", async () => {
+    const f = await createFixture([
+        tokenRecord("alice", "1111"),
+        tokenRecord("bob", "2222")
+    ], async (_url, options) => {
+        const { session_id } = JSON.parse(options.body).transport;
+        return successResponse(`subscription-${session_id}`);
+    });
+
+    try {
+        f.connections.startAuthorizedAccounts();
+        await waitFor(() => f.clients.size === 2);
+        const oldAlice = f.clients.get("alice");
+        const bob = f.clients.get("bob");
+        await oldAlice.welcome("old-alice");
+        await bob.welcome("bob");
+
+        f.connections.restartAccount("alice");
+        await waitFor(() => f.clients.get("alice") !== oldAlice);
+        const newAlice = f.clients.get("alice");
+        await newAlice.welcome("new-alice");
+        await oldAlice.revoke("subscription-new-alice", "authorization_revoked");
+        await oldAlice.notify("subscription-new-alice", "1111", "stale");
+        oldAlice.options.onStateChange("retry_exhausted");
+        await newAlice.notify("subscription-new-alice", "1111", "new");
+
+        assert.equal(oldAlice.stopped, 1);
+        assert.equal(bob.stopped, 0);
+        assert.equal(f.connections.getStatus("1111"), "connected");
+        assert.equal(f.connections.getStatus("2222"), "connected");
+        assert.deepEqual(f.calls.notifications.map(item => item.messageId), ["new"]);
+        assert.deepEqual(f.calls.revokedUsers, []);
+    } finally {
+        await f.cleanup();
+    }
+});
+
+test("Access expiry and rotation preserve a live socket, then reconnect uses the rotated token", async () => {
+    const require = createRequire(resolve(root, "apps/bridge/package.json"));
+    const { WebSocketServer } = require("ws");
+    const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    const sockets = [];
+    let f;
+
+    try {
+        await new Promise((resolve, reject) => {
+            server.once("listening", resolve);
+            server.once("error", reject);
+        });
+        server.on("connection", socket => sockets.push(socket));
+        const url = `ws://127.0.0.1:${server.address().port}/ws`;
+        const alice = tokenRecord("alice", "1111", 10000);
+        let now = Date.parse(alice.updatedAt);
+        f = await createFixture(
+            [alice],
+            async (_url, options) => {
+                const { session_id } = JSON.parse(options.body).transport;
+                return successResponse(`subscription-${session_id}`);
+            },
+            (_streamerId, options) => new EventSubClient({ ...options, url }),
+            () => now
+        );
+
+        function send(socket, id, type, payload) {
+            socket.send(JSON.stringify({
+                metadata: {
+                    message_id: id,
+                    message_type: type,
+                    message_timestamp: new Date(now).toISOString()
+                },
+                payload
+            }));
+        }
+
+        function welcome(socket, id) {
+            send(socket, `welcome-${id}`, "session_welcome", {
+                session: {
+                    id,
+                    status: "connected",
+                    connected_at: new Date(now).toISOString(),
+                    keepalive_timeout_seconds: 30,
+                    reconnect_url: null
+                }
+            });
+        }
+
+        function notify(socket, sessionId, messageId) {
+            send(socket, `envelope-${messageId}`, "notification", {
+                subscription: {
+                    id: `subscription-${sessionId}`,
+                    status: "enabled",
+                    type: "channel.chat.message",
+                    version: "1"
+                },
+                event: {
+                    broadcaster_user_id: "1111",
+                    message_id: messageId
+                }
+            });
+        }
+
+        f.connections.startAuthorizedAccounts();
+        await waitFor(() => sockets.length === 1);
+        welcome(sockets[0], "initial");
+        await waitFor(() => f.connections.getStatus("1111") === "connected");
+        now += 11000;
+        notify(sockets[0], "initial", "after-access-expiry");
+        await waitFor(() => f.calls.notifications.length === 1);
+
+        await f.lifecycle.maintain();
+        assert.deepEqual(f.calls.refreshes, ["refresh-alice"]);
+        assert.equal(f.connections.getStatus("1111"), "connected");
+        assert.equal(f.connections.getChatStatus("1111").eventSubConnected, true);
+        assert.equal(sockets[0].readyState, 1);
+        notify(sockets[0], "initial", "after-rotation");
+        await waitFor(() => f.calls.notifications.length === 2);
+
+        sockets[0].terminate();
+        await waitFor(() => sockets.length === 2);
+        welcome(sockets[1], "reconnected");
+        await waitFor(() => f.connections.getStatus("1111") === "connected");
+        notify(sockets[1], "reconnected", "after-reconnect");
+        await waitFor(() => f.calls.notifications.length === 3);
+        assert.deepEqual(f.calls.requests.map(call => call.options.headers.Authorization), [
+            "Bearer access-alice",
+            "Bearer access-refreshed-alice"
+        ]);
+        assert.deepEqual(f.calls.notifications.map(item => item.messageId), [
+            "after-access-expiry",
+            "after-rotation",
+            "after-reconnect"
+        ]);
+    } finally {
+        await f?.cleanup();
+        for (const socket of sockets) socket.terminate();
+        await new Promise(resolve => server.close(resolve));
     }
 });
