@@ -1,175 +1,29 @@
-# HKC StreamConnect - Endnutzer-Lizenzvereinbarung
+# Nutzungsbedingungen für HKC StreamConnect Community Edition
 
-**Status: ENTWURF - NICHT ZUR KOMMERZIELLEN VERWENDUNG FREIGEGEBEN**
+**Entwurf für 0.1.0-beta.4 · Rechtliche Freigabe durch den Produkteigentümer ausstehend**
 
-Version: 0.1.0-beta.2
-Rechteinhaber: Justin Barth
+## Gegenstand und Kosten
 
-Dieses Dokument beschreibt die vorgesehene kommerzielle
-Lizenzierung. Es ist noch kein freigegebener Endkundenvertrag.
+HKC StreamConnect zeigt Twitch-Chat in unterstützten Versionen von 7 Days to Die an. Zur Community Edition gehören der Spielclient und die dafür bereitgestellten Online-Funktionen.
 
-## 1. Vertragsgegenstand
+Die Nutzung der Community Edition ist kostenlos. Softwareupdates, die für die Community Edition bereitgestellt werden, sind ebenfalls kostenlos. Die Nutzung ist an keinen Lizenzkauf, kein Abonnement, keine Testfrist und keine Gerätewechselgebühr gebunden.
 
-HKC StreamConnect ist proprietaere Software zur Integration
-von Twitch-Chat-Inhalten in unterstuetzte Spielumgebungen.
+## Nutzungsrecht, Quellcode und Bezug
 
-Die Software besteht aus Client-Komponenten und zentral
-betriebenen Online-Diensten.
+Vorgesehen ist ein einfaches Recht, den autorisiert bezogenen Spielclient zu installieren und im Rahmen dieser Bedingungen bestimmungsgemäß zu nutzen. Das Nutzungsrecht überträgt keine Urheberrechte. HKC StreamConnect ist proprietär. Justin Barth behält die Rechte an den proprietären Teilen. Der Quellcode wird in einem privaten GitHub-Repository geführt.
 
-## 2. Nutzungsrecht
+Die Community Edition wird über Bezugsquellen bereitgestellt, die Justin Barth autorisiert. Für die Weiterverbreitung oder öffentliche Bereitstellung der proprietären Software ist die Zustimmung des Rechteinhabers erforderlich, soweit das anwendbare Recht dies vorsieht. Gesetzliche Rechte und Rechte aus anwendbaren Drittanbieter-Lizenzen bleiben unberührt. [Hinweise zu Drittanbieterkomponenten](THIRD-PARTY-NOTICES.md)
 
-Vorgesehen ist ein einfaches, zeitlich unbefristetes
-Nutzungsrecht an der proprietaeren Software fuer jeweils
-ein autorisiertes Geraet pro erworbener Lizenz.
+## Technische Voraussetzungen und externe Dienste
 
-Der Erwerb einer Lizenz beinhaltet keine Uebertragung
-des Urheberrechts oder des Eigentums am Quellcode.
+Für die Nutzung im Spiel braucht es Windows, eine unterstützte Version von 7 Days to Die, den Spielstart mit deaktiviertem Easy Anti-Cheat, eine Internetverbindung, ein registriertes Gerät und einen erreichbaren HKC-StreamConnect-Onlinedienst. Für den Chatempfang muss der gewünschte Kanal über den Dienst zugänglich sein. Wer einen eigenen Twitch-Kanal verbindet, benötigt ein Twitch-Konto und muss die erforderlichen Berechtigungen bei Twitch erteilen. Die Geräte-Zugangsdaten sind vertraulich zu behandeln.
 
-Zwingende gesetzliche Rechte bleiben unberuehrt.
+Für Twitch und 7 Days to Die gelten die jeweiligen Bedingungen der Anbieter. Technische Änderungen oder Ausfälle dieser Angebote können Funktionen von HKC StreamConnect beeinträchtigen. [Twitch-Nutzungsbedingungen](https://legal.twitch.com/en/legal/terms-of-service/) [7 Days to Die EULA](https://store.steampowered.com/eula/251570_eula_0?eulaLang=english)
 
-## 3. Kaufpreis und Aktivierung
+## Beta und Verfügbarkeit
 
-Der festgelegte einmalige Produktpreis betraegt 24,99 EUR.
+Beta.4 ist eine Vorabversion. Fehler, Einschränkungen und Änderungen an der Kompatibilität sind möglich. Der Chatempfang hängt von der Erreichbarkeit des HKC-StreamConnect-Onlinedienstes und von Twitch ab. Eine dauerhafte Verfügbarkeit des Onlinedienstes wird nicht zugesagt. Gesetzliche und ausdrücklich vereinbarte Rechte bleiben unberührt.
 
-Wiederkehrende Lizenzgebuehren sind nicht vorgesehen.
+## Gewährleistung, Haftung und Datenschutz
 
-Die Lizenzaktivierung erfolgt manuell nach Pruefung
-des Zahlungseingangs und Zuordnung zum autorisierten Geraet.
-
-Die steuerliche Preisbehandlung, Zahlungsarten und
-verbindlichen Aktivierungsfristen sind vor dem Verkauf
-abschliessend festzulegen.
-
-## 4. Kostenloser Testzeitraum
-
-Der kostenlose Testzeitraum betraegt 14 Tage und beginnt
-mit der erstmaligen Geräteregistrierung.
-
-Der Ablauf wird serverseitig bestimmt.
-
-Nach Ablauf des Testzeitraums ist fuer die weitere
-lizenzpflichtige Nutzung eine gueltige Lizenz erforderlich.
-
-Der Testzeitraum begruendet keine automatische
-Kaufverpflichtung.
-
-## 5. Geraetebindung und Geraetewechsel
-
-Eine Lizenz ist jeweils einem autorisierten Geraet zugeordnet.
-
-Ein Geraetewechsel ist grundsaetzlich kostenpflichtig
-vorgesehen und erfolgt ueber eine administrative
-Lizenzuebertragung.
-
-Die konkrete Gebuehr sowie die Voraussetzungen und
-Ausnahmen fuer einen Geraetewechsel sind noch festzulegen.
-
-Gesetzliche Ansprueche, insbesondere im Zusammenhang mit
-Maengeln und der Wiederherstellung vertragsgemaesser
-Nutzung, bleiben unberuehrt.
-
-Die Erneuerung abgelaufener technischer Zugangsdaten
-ist nicht automatisch ein kostenpflichtiger Geraetewechsel.
-
-## 6. Softwareupdates
-
-Alle zukuenftigen Versionen von HKC StreamConnect sind
-im erworbenen Lizenzumfang ohne erneute Lizenzgebuehr
-enthalten.
-
-Hieraus folgt keine bereits festgelegte Zusage zu
-bestimmten Entwicklungsintervallen oder neuen Funktionen.
-
-Gesetzliche Aktualisierungspflichten bleiben unberuehrt.
-
-## 7. Lifetime-Lizenz und Online-Dienste
-
-Die Softwarelizenz ist zeitlich unbefristet vorgesehen.
-
-Die Bereitstellung zentraler Online-Dienste ist fuer
-die Dauer des Produktbetriebs vorgesehen.
-
-Die konkreten Leistungspflichten, Mindestverfuegbarkeit,
-Voraussetzungen einer Diensteinstellung, Ankuendigungsfristen
-und etwaigen Ansprueche der Lizenznehmer sind vor dem
-kommerziellen Angebot rechtlich zu klaeren.
-
-Dieser Abschnitt begruendet kein uneingeschraenktes Recht
-zur willkuerlichen Einstellung vertraglich geschuldeter
-Leistungen.
-
-## 8. Distribution und Quellcode
-
-Der proprietaere Quellcode ist nicht zur allgemeinen
-Veroeffentlichung vorgesehen.
-
-Die Distribution erfolgt ueber autorisierte Bezugsquellen.
-
-Vorgesehene Beschraenkungen der Vervielfaeltigung,
-Bearbeitung und Weitergabe gelten nur im rechtlich
-zulaessigen Umfang.
-
-Zwingende gesetzliche Rechte und Rechte aus anwendbaren
-Drittanbieter-Lizenzen bleiben unberuehrt.
-
-## 9. Lizenzmissbrauch und Sperrungen
-
-Technische Massnahmen zur Verhinderung unberechtigter
-Mehrfachnutzung und wiederholter Testregistrierungen
-sind vorgesehen.
-
-Die konkreten Voraussetzungen einer Lizenzsperrung,
-eines Lizenzentzugs und eines Wiederherstellungsverfahrens
-sind vor dem kommerziellen Angebot festzulegen.
-
-Eine willkuerliche Sperrung rechtmaessig erworbener
-Lizenzen ist nicht vorgesehen.
-
-## 10. Drittanbieterkomponenten
-
-Drittanbieterkomponenten unterliegen ihren jeweiligen
-Originallizenzen.
-
-Die proprietaeren Bedingungen fuer HKC StreamConnect
-schraenken keine Rechte ein, die durch anwendbare
-Drittanbieter-Lizenzen gewaehrt werden.
-
-Ein vollstaendiger Drittanbieter-Lizenznachweis ist
-vor der Distribution zu erstellen.
-
-## 11. Datenschutz und externe Dienste
-
-Die Verarbeitung personenbezogener Daten und die Nutzung
-externer Dienste, insbesondere Twitch, sind in gesonderten
-Datenschutzinformationen zu beschreiben.
-
-Die datenschutzrechtliche Pruefung und die Pruefung
-der Bedingungen externer Dienste sind noch nicht abgeschlossen.
-
-## 12. Gewaehrleistung und Haftung
-
-Die gesetzlichen Rechte der Nutzer bleiben unberuehrt.
-
-Abweichende oder ergaenzende Vertragsbedingungen
-zu Gewaehrleistung und Haftung beduerfen einer
-gesonderten rechtlichen Pruefung.
-
-## 13. Verbraucherinformationen
-
-Soweit einschlaegig, sind vor Vertragsschluss die
-gesetzlich erforderlichen Verbraucherinformationen,
-Widerrufsbelehrungen, Preisangaben und Informationen
-zur Bereitstellung digitaler Produkte zur Verfuegung
-zu stellen.
-
-Diese Informationen sind noch nicht Bestandteil eines
-freigegebenen kommerziellen Bestellprozesses.
-
-## 14. Freigabestatus
-
-Dieser Entwurf ist nicht fuer den kommerziellen Vertrieb
-freigegeben.
-
-Die rechtliche Pruefung, Drittanbieter-Lizenzpruefung,
-Datenschutzpruefung und Pruefung der kommerziellen
-Twitch-Integration stehen noch aus.
+Für Gewährleistung und Haftung gelten die anwendbaren gesetzlichen Regelungen. Gesetzliche Aktualisierungspflichten bleiben unberührt. Informationen zur Verarbeitung personenbezogener Daten werden in gesonderten Datenschutzinformationen bereitgestellt.

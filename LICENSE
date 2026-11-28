@@ -1,26 +1,16 @@
-HKC StreamConnect
+HKC StreamConnect Community Edition
 Copyright (c) 2026 Justin Barth.
 All rights reserved.
 
-HKC StreamConnect is proprietary software.
+HKC StreamConnect is proprietary software. Its source code is maintained
+in a private repository. The Community Edition is intended for use without
+charge and for distribution through sources authorized by the rights holder.
 
-No general permission to reproduce, distribute, modify,
-sublicense or commercially exploit the proprietary software
-is granted by this copyright notice.
+Authorization to install and use the proprietary components is governed
+by applicable terms or separate permission from the rights holder.
+Approval of the proposed Community Edition terms in EULA.md is pending.
+Rights granted by applicable law remain unaffected.
 
-Use of the software requires separate authorization from
-the rights holder or a valid applicable license agreement.
-
-Mandatory statutory rights remain unaffected.
-
-Third-party components remain subject to their respective
-copyright notices and license terms. This proprietary
-copyright notice does not restrict rights granted under
-applicable third-party licenses.
-
-Release 0.1.0-beta.2 is an internal technical beta.
-This notice does not authorize public distribution,
-commercial sale or production availability.
-
-The commercial end-user license agreement is pending
-legal review and final approval.
+Third-party components are governed by their respective copyright
+notices and license terms. Rights granted under those licenses remain
+unaffected. See THIRD-PARTY-NOTICES.md and the applicable component notices.

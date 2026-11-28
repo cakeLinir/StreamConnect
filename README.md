@@ -1,7 +1,39 @@
-# HKC StreamConnect
+# HKC StreamConnect Community Edition
 
-Creator Self-Service Portal mit Backend-Hotfix `v0.1.0-beta.2.1` und
-clientseitiger HUD-Anpassung – Zielversion `v0.1.0-beta.3`.
+HKC StreamConnect bringt Twitch-Chat als konfigurierbares HUD in 7 Days to Die.
+Die Community Edition wird dauerhaft kostenlos angeboten. Nutzung und
+Softwareupdates sind kostenlos und erfordern weder Kauf, Abonnement noch
+befristete Testphase. Auch für einen Gerätewechsel fällt keine Gebühr an.
+
+Der Quellcode ist proprietär und liegt in einem privaten GitHub-Repository.
+Rechteinhaber ist Justin Barth. Client-Pakete werden über autorisierte Quellen
+verteilt. Das Spiel-HUD benötigt eine authentifizierte Geräteverbindung zum
+StreamConnect-Dienst. Creator melden sich im Portal über Twitch an und erteilen
+die Chat-Berechtigung separat.
+
+Der [Nutzungsentwurf](./EULA.md) und die
+[Produkt- und Distributionsvorgaben](./docs/licensing/PRODUCT-LICENSING.md)
+beschreiben das Modell der Community Edition. Die Freigabe der Nutzungsbedingungen
+durch den Produkteigentümer steht aus.
+
+Das nächste Gesamtrelease ist `0.1.0-beta.4`. Die geplanten
+Komponentenversionen, der Abnahmestand und die weiteren Entwicklungsschritte
+stehen in der [Community-Roadmap](./docs/ROADMAP.md).
+
+## Installation und Update des Clients
+
+Die Community Edition verwendet den Client `0.1.0-beta.3`. Die dokumentierte
+Spielversion ist 7 Days to Die 3.4.0 (b10) unter Windows. Das Spiel muss für die
+Mod mit deaktiviertem Easy Anti-Cheat starten. Für den Chatempfang benötigt
+der Client eine gültige Geräteregistrierung am autorisierten Gateway.
+
+Verwende für Neuinstallationen das autorisierte Client-Paket `0.1.0-beta.3`.
+Wenn dieser Client bereits installiert ist, kann er für die Community Edition
+weiterverwendet werden. Bewahre bei einer Installation oder einem Update die
+lokalen Einstellungen und geschützten Geräte-Credentials getrennt vom
+Mod-Ordner auf. Details stehen in der
+[Client-Installation](./docs/releases/0.1.0-beta.3/CLIENT-INSTALLATION.md) und
+in [Client-Update und Rollback](./docs/releases/0.1.0-beta.3/CLIENT-UPDATE.md).
 
 ## Client-HUD (Beta.3)
 
@@ -83,11 +115,13 @@ separat erteilen, den serverseitig bestätigten Autorisierungs- und
 EventSub-Status prüfen, die öffentliche Freigabe verwalten und die
 Chat-Autorisierung wieder trennen.
 
-Der EventSub-Multi-User-Hotfix verwendet eine eigene WebSocket-Session je
-autorisiertem Twitch-Konto. Architekturursache, Statusverhalten, Twitch-Limits
-und gezielte Live-Abnahme sind in den
-[Hotfix-Hinweisen](./docs/releases/0.1.0-beta.2.1/RELEASE-NOTES.md)
-dokumentiert. Er ändert weder Client-Protokoll noch Geräteauthentifizierung.
+Die Bridge `0.1.0-beta.2.2` verwaltet pro autorisiertem Twitch-Konto eine eigene
+EventSub-WebSocket-Sitzung. Sie validiert gespeicherte Chat-Autorisierungen
+beim Start und regelmäßig im Betrieb. Wenn Twitch ein Access-Token ablehnt,
+versucht die Bridge die Erneuerung mit dem gespeicherten Refresh-Token und
+persistiert erneuerte Tokens verschlüsselt. Eine nutzbare EventSub-Sitzung
+läuft während der Erneuerung weiter. Betriebsdetails stehen in der
+[Bridge-Hotfix-Diagnose](./docs/releases/0.1.0-beta.2.2/DIAGNOSIS.md).
 
 Die Twitch-WebSocket-Limits gelten pro `Client-ID`/`User-ID`-Kombination, nicht
 global für alle Creator. Beim Bridge-Start werden höchstens zwei
@@ -148,16 +182,19 @@ und einen anderen als `TWITCH_TOKEN_ENCRYPTION_KEY` (64 Hex-Zeichen). Erzeuge
 den Token-Schlüssel einmalig und ändere ihn nicht, solange die dazugehörige
 lokale Token-Datei weiterverwendet wird.
 
-Vor jedem Build den Hotfix-Worktree prüfen und verwenden:
+Führe den Build aus dem Stammverzeichnis des Community-Worktrees aus.
 
 ```powershell
-Set-Location 'C:\Users\hunde\Documents\GitHub\StreamConnect-EventSub-Hotfix'
-Get-Location
 git branch --show-current
 npm ci
+npm run build --workspace @hkc/streamconnect-shared
 npm run build
 New-Item -ItemType Directory -Force data\creator-acceptance | Out-Null
 ```
+
+Die [lokale Konfigurationsvorlage](./.env.example) enthält die Variablen für
+beide Prozesse. Für die unten gezeigten Befehle werden sie direkt in den
+jeweiligen PowerShell-Terminals gesetzt.
 
 **PowerShell-Terminal 1 – Gateway:**
 
@@ -173,9 +210,9 @@ $env:GATEWAY_OWNER_TWITCH_CLIENT_SECRET = '<Owner-Twitch-Client-Secret>'
 npm run start:gateway
 ```
 
-**PowerShell-Terminal 2 – Bridge:** Verwende dieselbe lokale Datenbank nur für
-Gateway-Tabellen, aber eine separate lokale verschlüsselte Token-Datei für die
-Bridge.
+**PowerShell-Terminal 2 für die Bridge**
+
+Die Bridge verwendet eine separate, lokal verschlüsselte Token-Datei.
 
 ```powershell
 $env:NODE_ENV = 'development'

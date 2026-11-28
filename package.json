@@ -1,8 +1,8 @@
 {
     "name":  "hkc-streamconnect",
-    "version":  "0.1.0-beta.2.2",
+    "version":  "0.1.0-beta.4",
     "private":  true,
-    "description":  "HKC StreamConnect - Twitch integration for 7 Days to Die",
+    "description":  "HKC StreamConnect Free Community Edition - Twitch chat HUD for 7 Days to Die",
     "workspaces":  [
                        "apps/bridge",
                        "apps/gateway",

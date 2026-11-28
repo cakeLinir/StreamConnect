@@ -1,64 +1,26 @@
-# HKC StreamConnect - Product Licensing
+# HKC StreamConnect Community Edition
 
-Status: Confirmed product decisions.
-Implementation status: Planned.
-Commercial release authorization: Not granted.
+## Produktentscheidungen für Beta.4
 
-## Confirmed decisions
-
-| Property | Decision |
+| Bereich | Festlegung |
 | --- | --- |
-| Rights holder | Justin Barth |
-| License model | Proprietary |
-| Source availability | Private / closed source |
-| Distribution | Authorized sources only |
-| Billing | One-time purchase |
-| Purchase price | EUR 24.99 |
-| License duration | Perpetual |
-| License scope | One device |
-| Free trial | 14 days |
-| Trial start | First device registration |
-| Activation | Manual |
-| Device transfer | Paid |
-| Updates | All future software versions included |
-| Online service | Duration of product operation |
-| Recurring license fees | None |
+| Produktmodell | Dauerhaft kostenlose Community Edition während des Betriebs |
+| Zahlungsmodell | Kein Kauf, kein Abonnement und keine Zahlungsverwaltung |
+| Zugang | Authentifizierte und registrierte Geräte mit den vorgesehenen Kanalberechtigungen |
+| Nutzungsdauer und Gerätewechsel | Zugang ohne Testfrist oder Gerätewechselgebühr |
+| Softwareupdates | Für die Community Edition bereitgestellte Updates sind kostenlos |
+| Rechteinhaber | Justin Barth |
+| Quellcode | Proprietär, privates GitHub-Repository |
+| Distribution | Softwarepakete über von Justin Barth autorisierte Bezugsquellen |
 
-## Technical requirements
+Der Spielclient nutzt den Onlinedienst, um Twitch-Chat in unterstützten Versionen von 7 Days to Die anzuzeigen. Geräteauthentifizierung und Kanalberechtigungen schützen diesen Zugang. Das kostenlose Produktmodell enthält keine Zusage zur dauerhaften Verfügbarkeit des Onlinedienstes.
 
-- License validation must be server-side.
-- Device authentication and license entitlement are separate.
-- One paid license permits one active device binding.
-- Trial timestamps are authoritative server timestamps.
-- Trial duration is 1209600000 milliseconds.
-- Credential renewal must not invalidate a paid entitlement.
-- Device transfer must preserve the original entitlement.
-- Device transfer must deactivate the previous binding.
-- Administrative license actions must be auditable.
-- Reinstallation must not automatically grant a new trial.
-- Existing sessions must respect license expiration and revocation.
-- No commercial enforcement is implemented in this release.
+Die Nutzungsbedingungen liegen als Entwurf vor. Der Produkteigentümer muss vor der Distribution die Bedingungen und Bezugsquellen freigeben. Die Rechte sind im Urheberrechtshinweis und in den Drittanbieterhinweisen dokumentiert. [Nutzungsbedingungen](../../EULA.md) [Urheberrechtshinweis](../../LICENSE) [Drittanbieterhinweise](../../THIRD-PARTY-NOTICES.md)
 
-## Unresolved decisions
+## Prüfung vor der Freigabe
 
-- Device transfer fee.
-- Device transfer exceptions and recovery procedures.
-- Payment methods and payment verification procedures.
-- Tax treatment and final consumer price presentation.
-- Activation deadlines.
-- Online service discontinuation conditions.
-- Customer identification and entitlement recovery.
-- Third-party licensing obligations.
-- Twitch commercial integration authorization.
-- Privacy and consumer protection requirements.
+- Die tatsächliche Anbieterrolle, Kontaktangaben, den Geltungsbereich, die Datenschutzinformationen und gegebenenfalls Verbraucherinformationen anhand des vorgesehenen Angebots klären. Soweit deutsches Recht einschlägig ist, können bei kostenlosen digitalen Angeboten auch Zweck und Umfang der Verarbeitung personenbezogener Daten für die Anwendbarkeit von Verbraucherregeln relevant sein. Auswirkungen auf Aktualisierungspflichten, Gewährleistung und Haftung prüfen. [§ 327 BGB](https://www.gesetze-im-internet.de/bgb/__327.html) [§ 327f BGB](https://www.gesetze-im-internet.de/bgb/__327f.html) [§ 309 BGB](https://www.gesetze-im-internet.de/bgb/__309.html) [Richtlinie (EU) 2019/770](https://eur-lex.europa.eu/eli/dir/2019/770/oj)
+- Den Umfang von Nutzungsrecht und Weitergabe anhand des anwendbaren Rechts prüfen. Bei deutschem Recht sind insbesondere die gesetzlichen Ausnahmen für Computerprogramme zu berücksichtigen. [§ 69g UrhG](https://www.gesetze-im-internet.de/urhg/__69g.html)
+- Twitch-API-Nutzung und Chatdatenverarbeitung, den Einsatz des Mods mit 7 Days to Die und die geplanten Distributionspakete einschließlich Drittanbieterhinweisen für die tatsächliche Freigabe prüfen. [Twitch Developer Services Agreement](https://legal.twitch.com/en/legal/developer-agreement/) [7 Days to Die EULA](https://store.steampowered.com/eula/251570_eula_0?eulaLang=english)
 
-## Release boundaries
-
-Release 0.1.0-beta.2 remains an internal technical beta.
-
-The commercial license system must be implemented and
-accepted separately before commercial distribution.
-
-This specification records product decisions and
-technical requirements. It is not an end-user contract
-and does not establish legal compliance.
+Die Lizenzpolitik von Beta.2 dokumentiert den damaligen Entwicklungsstand. Der kommerzielle Entwicklungsstand ist im Branch `feature/device-and-license-management` verfügbar. [Beta.2-Lizenzpolitik](history/beta.2/license-policy.json)
