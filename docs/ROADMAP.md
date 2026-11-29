@@ -6,15 +6,17 @@ produktiven Beta.2.2-Bridge-Hotfix zusammen. Gateway-Geräteauthentifizierung,
 HUD-Tickets, Kanalberechtigungen und beide Twitch-OAuth-Flows bleiben Teil des
 Betriebs.
 
-## Vorgesehene Versionen
+## Versionen des Release Candidates
 
 | Komponente | Version | Grundlage |
 | --- | --- | --- |
-| 7 Days to Die Client | `0.1.0-beta.3` | Finaler Client mit HUD-Einstellungen und lokalen Filtern |
-| Gateway | `0.1.0-beta.2` | Vorhandene Geräteauthentifizierung, Creator-Portal und Chat-Zustellung |
+| 7 Days to Die Client | `0.1.0-beta.4` | Beta.3-HUD plus begrenzte Diagnosewarteschlange und neue Versionskennung |
+| Gateway | `0.1.0-beta.4` | Community-Zugriff, Kapazitäts- und Zustellschutz sowie Produktseite |
 | Bridge | `0.1.0-beta.2.2` | Produktiver Twitch-Token-Lifecycle und getrennte EventSub-Sitzungen |
 | Shared Contracts | `0.1.0-beta.2` | Bestehender Protokollvertrag v1 |
+| Protokoll | `1` | Bestehendes Nachrichtenformat |
 | Gesamtrelease | `0.1.0-beta.4` | Zielversion der Community Edition |
+| Release Candidate | `0.1.0-beta.4-rc.1` | Lokale Paketierung |
 
 ## Beta.4
 
@@ -22,8 +24,8 @@ Betriebs.
 | --- | --- | --- |
 | 8.1 | Community-Integration | Beta.3-Client und Beta.2.2-Bridge integrieren, aktuelle Produktdokumentation auf kostenlose Nutzung umstellen und die gemeinsame Basis lokal prüfen. |
 | 8.2 | Community-Zugriff und Betriebssicherheit | Authentifizierten kostenlosen Zugriff, Geräteschutz und Kanalrechte lokal geprüft. Kapazitätsgrenzen und Betriebsdiagnose dokumentiert. |
-| 8.3 | Distribution und Produktdokumentation | Autorisierte Bezugswege sowie die Installations- und Updatehinweise für die Distribution vorbereiten. |
-| 8.4 | Release Candidate und Abnahme | Den vorgesehenen Release Candidate paketieren und die offenen Abnahmefälle für Langzeitbetrieb sowie Gateway-ACK unter Last klären. |
+| 8.3 | Distribution und Produktdokumentation | Produktseite, lokale RC-Pakete und Prüfsummen sowie Installations-, Update- und Betreiberunterlagen vorbereiten. |
+| 8.4 | Integrierte Release-Abnahme | Den paketierten Release Candidate prüfen und die offenen Abnahmefälle für Langzeitbetrieb sowie Gateway-ACK unter Last klären. |
 | 8.5 | Beta.4 Community-Release | Nach dokumentierter Abnahme und Freigabe durch den Produkteigentümer die Community-Version bereitstellen. |
 
 ## Abnahmestand
@@ -44,17 +46,8 @@ Vergleichsläufe und die verbleibende Unsicherheit.
 Der Produkteigentümer muss die Nutzungsbedingungen vor der Veröffentlichung
 freigeben. [Entwurf der Nutzungsbedingungen](../EULA.md)
 
-## Vorbereitung für Phase 8.3
-
-- Den lokal geprüften Phase-8.2-Commit als Basis verwenden und den Startauftrag
-  des Produkteigentümers abwarten.
-- Paketumfang, autorisierte Bezugswege sowie Versionskennzeichnung und
-  Prüfsummen der Community-Artefakte festlegen. Die Komponentenmetadaten
-  dieser Entwicklungsphase entsprechen der Phase-8.1-Basis.
-- Installations- und Rückrollhinweise für bestehende Geräte und den
-  Nutzungsentwurf für die Freigabe vorbereiten. Den ACK-Lastfall und die
-  produktive Langzeitbeobachtung in die Abnahme des Release Candidates
-  übernehmen.
+Die [Release-Übergabe](./releases/0.1.0-beta.4/RELEASE-READINESS.md)
+beschreibt die Pakete, die Freigabepunkte und die Voraussetzungen für Phase 8.4.
 
 ## Vorgemerkte Folgereleases
 

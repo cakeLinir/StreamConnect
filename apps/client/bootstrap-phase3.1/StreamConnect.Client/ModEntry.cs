@@ -16,7 +16,7 @@ namespace HKC.StreamConnect.Client
                 hudObject.AddComponent<StreamConnectInputController>();
                 hudObject.AddComponent<StreamConnectMenu>();
 
-                Debug.Log("[HKC StreamConnect] Phase 3.2 HUD initialized successfully.");
+                Debug.Log("[HKC StreamConnect] HUD initialized: " + ClientVersion.Value);
             }
             catch (Exception ex)
             {

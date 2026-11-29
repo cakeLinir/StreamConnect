@@ -16,9 +16,12 @@ Der [Nutzungsentwurf](./EULA.md) und die
 beschreiben das Modell der Community Edition. Die Freigabe der Nutzungsbedingungen
 durch den Produkteigentümer steht aus.
 
-Das nächste Gesamtrelease ist `0.1.0-beta.4`. Die geplanten
-Komponentenversionen, der Abnahmestand und die weiteren Entwicklungsschritte
-stehen in der [Community-Roadmap](./docs/ROADMAP.md).
+Das Zielrelease ist `0.1.0-beta.4`. Der Kandidat `0.1.0-beta.4-rc.1` ist
+für die lokale Paketprüfung vorgesehen. Versionsmatrix, Paketierung und
+offene Freigaben stehen in der
+[Release-Übergabe](./docs/releases/0.1.0-beta.4/RELEASE-READINESS.md).
+Die weiteren Entwicklungsschritte stehen in der
+[Community-Roadmap](./docs/ROADMAP.md).
 Die [Zugriffs- und Kapazitätsdokumentation](./docs/community/ACCESS-AND-LIMITS.md)
 beschreibt Geräte-Credentials, Kanalrechte und Betriebsgrenzen. Die
 [Betriebsdiagnose](./docs/community/OPERATIONS.md) erläutert die Auswertung von
@@ -26,20 +29,18 @@ Gateway- und Bridge-Messwerten.
 
 ## Installation und Update des Clients
 
-Die Community Edition verwendet den Client `0.1.0-beta.3`. Die dokumentierte
-Spielversion ist 7 Days to Die 3.4.0 (b10) unter Windows. Das Spiel muss für die
-Mod mit deaktiviertem Easy Anti-Cheat starten. Für den Chatempfang benötigt
-der Client eine gültige Geräteregistrierung am autorisierten Gateway.
+Der Community-Release-Candidate verwendet den Client `0.1.0-beta.4`. Die
+dokumentierte Spielversion ist 7 Days to Die 3.4.0 (b10) unter Windows. Das
+Spiel muss für die Mod mit deaktiviertem Easy Anti-Cheat starten. Für den
+Chatempfang benötigt der Client eine gültige Geräteregistrierung am
+autorisierten Gateway.
 
-Verwende für Neuinstallationen das autorisierte Client-Paket `0.1.0-beta.3`.
-Wenn dieser Client bereits installiert ist, kann er für die Community Edition
-weiterverwendet werden. Bewahre bei einer Installation oder einem Update die
-lokalen Einstellungen und geschützten Geräte-Credentials getrennt vom
-Mod-Ordner auf. Details stehen in der
-[Client-Installation](./docs/releases/0.1.0-beta.3/CLIENT-INSTALLATION.md) und
-in [Client-Update und Rollback](./docs/releases/0.1.0-beta.3/CLIENT-UPDATE.md).
+Bei einem Update von Beta.3 bleiben die lokalen Einstellungen und geschützten
+Geräte-Credentials außerhalb des Mod-Ordners erhalten. Details stehen in der
+[Client-Installation](./docs/releases/0.1.0-beta.4/CLIENT-INSTALLATION.md) und
+in der [Anleitung zum Update von Beta.3](./docs/releases/0.1.0-beta.4/CLIENT-UPDATE.md).
 
-## Client-HUD (Beta.3)
+## Client-HUD
 
 Das F8-Menue bietet die Tabs Kanaele, Darstellung, Filter und Verbindung.
 Die bestehende Mehrkanalauswahl und Geraeteauthentifizierung bleiben erhalten.

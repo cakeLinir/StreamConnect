@@ -1,55 +1,4 @@
-export const OWNER_LANDING_HTML = `<!doctype html>
-<html lang="de">
-<head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="theme-color" content="#111114">
-    <title>HKC StreamConnect – Twitch-Chat für deinen Stream</title>
-    <link rel="stylesheet" href="/assets/portal.css">
-    <script src="/assets/portal.js" defer></script>
-</head>
-<body data-page="landing">
-    <header class="topbar">
-        <a class="brand" href="/" aria-label="HKC StreamConnect Startseite">
-            <span class="brand-mark" aria-hidden="true">HKC</span>
-            <span>StreamConnect</span>
-        </a>
-        <a class="button button-twitch button-small" href="/auth/twitch/start">
-            <span class="twitch-mark" aria-hidden="true">T</span>
-            Mit Twitch anmelden
-        </a>
-    </header>
-    <main>
-        <section class="hero">
-            <div class="hero-copy">
-                <p class="eyebrow"><span class="live-dot"></span> DEIN STREAM. DEIN CHAT.</p>
-                <h1>Dein Twitch-Chat.<br><span>Direkt im Spiel.</span></h1>
-                <p class="lead">HKC StreamConnect verbindet deinen Twitch-Chat sicher mit dem HUD in 7 Days to Die. Melde dich an, autorisiere den Chat und verwalte deinen Kanal selbst.</p>
-                <a class="button button-twitch" href="/auth/twitch/start">
-                    <span class="twitch-mark" aria-hidden="true">T</span>
-                    Mit Twitch anmelden
-                    <span aria-hidden="true">→</span>
-                </a>
-                <p class="hint">Sicherer Login über Twitch. Dein Kanal bleibt zunächst privat.</p>
-            </div>
-            <div class="hero-card" aria-label="So funktioniert StreamConnect">
-                <div class="card-top"><span class="signal"></span><span class="signal"></span><span class="signal"></span><span class="card-label">STREAMCONNECT / SO GEHT'S</span></div>
-                <div class="chat-line chat-system"><span class="chat-icon">01</span><span><b>Twitch-Anmeldung</b><small>Deine Identität wird verifiziert</small></span></div>
-                <div class="chat-line"><span class="chat-avatar avatar-red">02</span><span><b>Chat autorisieren</b><small>Du erteilst die Berechtigung bei Twitch</small></span></div>
-                <div class="chat-line"><span class="chat-avatar avatar-purple">03</span><span><b>Verbindung verwalten</b><small>Status und Freigabe im Dashboard</small></span></div>
-                <div class="card-footer"><span class="live-dot"></span> DU BEHÄLTST DIE KONTROLLE</div>
-            </div>
-        </section>
-        <section class="features">
-            <div><span class="feature-number">01</span><h2>Einmal anmelden</h2><p>Deine Twitch-Identität wird sicher verifiziert. Dein Kanal wird automatisch registriert.</p></div>
-            <div><span class="feature-number">02</span><h2>Chat autorisieren</h2><p>Erteile die benötigte Chat-Berechtigung separat und bestätige sie direkt bei Twitch.</p></div>
-            <div><span class="feature-number">03</span><h2>Selbst verwalten</h2><p>Prüfe den Verbindungsstatus, trenne den Chat oder ändere die öffentliche Freigabe jederzeit.</p></div>
-        </section>
-        <section class="privacy-note"><span class="privacy-icon" aria-hidden="true">◆</span><p><strong>Privat, bis du es änderst.</strong> Neue Kanäle sind nicht öffentlich. Zugangsdaten bleiben serverseitig und werden verschlüsselt gespeichert.</p></section>
-    </main>
-    <footer><span>HKC StreamConnect</span><span>Für Creator entwickelt. Von dir kontrolliert.</span></footer>
-</body>
-</html>`;
+import { PRODUCT_PATH } from "./product-portal.js";
 
 export const OWNER_DASHBOARD_HTML = `<!doctype html>
 <html lang="de">
@@ -67,7 +16,10 @@ export const OWNER_DASHBOARD_HTML = `<!doctype html>
             <span class="brand-mark" aria-hidden="true">HKC</span>
             <span>StreamConnect</span>
         </a>
-        <button class="button button-quiet button-small" id="logout" type="button">Abmelden</button>
+        <nav class="topbar-actions" aria-label="Creator-Dashboard">
+            <a class="button button-quiet button-small" href="${PRODUCT_PATH}">Produkt &amp; Download</a>
+            <button class="button button-quiet button-small" id="logout" type="button">Abmelden</button>
+        </nav>
     </header>
     <main class="dashboard">
         <section class="dashboard-heading">
@@ -102,7 +54,7 @@ export const OWNER_DASHBOARD_HTML = `<!doctype html>
         </section>
         <section class="security-footnote"><span aria-hidden="true">◆</span><p>Deine Twitch-Tokens und internen Verbindungsdaten werden niemals an diese Seite ausgegeben.</p></section>
     </main>
-    <footer><span>HKC StreamConnect</span><a href="/">Zur Startseite</a></footer>
+    <footer><span>HKC StreamConnect</span><a href="${PRODUCT_PATH}">Produktseite</a></footer>
 </body>
 </html>`;
 

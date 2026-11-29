@@ -2,9 +2,9 @@
 <xml>
   <Name value="HKC_StreamConnect" />
   <DisplayName value="HKC StreamConnect" />
-  <Description value="HKC StreamConnect client bootstrap for 7 Days to Die." />
+  <Description value="HKC StreamConnect Free Community Edition Twitch chat HUD for 7 Days to Die." />
   <Author value="hundekuchen" />
-  <Version value="0.1.0.3" />
-  <Website value="https://hundekuchenlive.de" />
+  <Version value="0.1.0.4" />
+  <Website value="https://streamconnect.hundekuchenlive.de" />
   <SkipWithAntiCheat value="true" />
 </xml>

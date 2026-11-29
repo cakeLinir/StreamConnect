@@ -581,9 +581,9 @@ namespace HKC.StreamConnect.Client
                             "client.hello",
                             new
                             {
-                                clientVersion = "0.1.0-beta.3",
+                                clientVersion = ClientVersion.Value,
                                 gameVersion = "3.4",
-                                modVersion = "0.1.0-beta.3"
+                                modVersion = ClientVersion.Value
                             },
                             cancellationToken
                         ).ConfigureAwait(false);

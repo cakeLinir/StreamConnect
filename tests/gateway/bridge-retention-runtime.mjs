@@ -6,6 +6,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import WebSocket from "ws";
+import gatewayPackage from "../../apps/gateway/package.json" with { type: "json" };
 import {
     BridgeToGatewaySchema
 } from "@hkc/streamconnect-shared";
@@ -288,7 +289,7 @@ async function start() {
 
     assert.equal(
         ready.payload.gatewayVersion,
-        "0.1.0-beta.2"
+        gatewayPackage.version
     );
 
     console.log(

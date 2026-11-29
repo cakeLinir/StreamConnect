@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { get as httpGet } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -13,6 +15,9 @@ const PUBLIC_ORIGIN = "https://streamconnect.hundekuchenlive.de";
 const REDIRECT_URI = `${PUBLIC_ORIGIN}/auth/twitch/callback`;
 const OWNER_ID = "123456789";
 const OTHER_ID = "987654321";
+const ZIP = "HKC-StreamConnect-Client-0.1.0-beta.4-rc.1.zip";
+const DOWNLOAD_PATH = `/assets/releases/${ZIP}`;
+const METADATA_PATH = "/assets/releases/release-metadata.json";
 
 function getCookie(response, name) {
     const header = response.headers
@@ -59,9 +64,12 @@ async function withServer(callback, options = {}) {
     const sessions = new OwnerSessionStore();
 
     const server = await startOwnerHttpServer({
-        publicOrigin: PUBLIC_ORIGIN,
-        redirectUri: REDIRECT_URI,
+        publicOrigin: options.publicOrigin ?? PUBLIC_ORIGIN,
+        redirectUri: options.publicOrigin
+            ? `${options.publicOrigin}/auth/twitch/callback`
+            : REDIRECT_URI,
         port: 0,
+        localReleaseDirectory: options.localReleaseDirectory,
         states: new OwnerOAuthStateStore(),
         sessions,
         registry,
@@ -106,6 +114,7 @@ async function withServer(callback, options = {}) {
 
     try {
         await callback({
+            base,
             request,
             registry,
             sessions,
@@ -230,7 +239,92 @@ test("Valid owner session is redirected from landing to dashboard", async () => 
             headers: { Cookie: session }
         });
         assert.equal(dashboard.status, 200);
-        assert.match(await dashboard.text(), /CREATOR-DASHBOARD/);
+        const dashboardHtml = await dashboard.text();
+        assert.match(dashboardHtml, /CREATOR-DASHBOARD/);
+        assert.match(dashboardHtml, /href="\/assets\/product"/);
+
+        const product = await request("/assets/product", {
+            headers: { Cookie: session }
+        });
+        assert.equal(product.status, 200);
+        assert.match(await product.text(), /href="\/dashboard">Creator-Dashboard/);
+    });
+});
+
+test("Product page announces candidate while downloads are gated on public origin", async () => {
+    await withServer(async ({ request }) => {
+        const page = await request("/");
+        const html = await page.text();
+        assert.match(html, /0\.1\.0-beta\.4-rc\.1 · Release Candidate/);
+        assert.match(html, /wartet auf die Betreiberfreigabe/);
+        assert.ok(!html.includes(DOWNLOAD_PATH));
+        assert.equal((await request(DOWNLOAD_PATH)).status, 404);
+        assert.equal((await request(METADATA_PATH)).status, 404);
+    }, { localReleaseDirectory: join(tmpdir(), "unused-public-origin-release") });
+});
+
+test("Local preview serves and verifies the actual client candidate archive", {
+    skip: !process.env.GATEWAY_RELEASE_TEST_DIR
+}, async () => {
+    const directory = process.env.GATEWAY_RELEASE_TEST_DIR;
+    await withServer(async ({ base, request }) => {
+        const page = await request("/");
+        assert.equal(page.status, 200);
+        const html = await page.text();
+        assert.ok(html.includes(`href="${DOWNLOAD_PATH}"`));
+        assert.ok(html.includes(`href="${METADATA_PATH}"`));
+
+        const metadataResponse = await request(METADATA_PATH);
+        assert.equal(metadataResponse.status, 200);
+        assert.equal(metadataResponse.headers.get("cache-control"), "no-store");
+        const metadata = await metadataResponse.json();
+        assert.equal(metadata.status, "release-candidate");
+        assert.equal(metadata.fileName, ZIP);
+        assert.equal(metadata.downloadPath, DOWNLOAD_PATH);
+        assert.equal(metadata.eacMustBeDisabled, true);
+
+        const response = await request(DOWNLOAD_PATH);
+        assert.equal(response.status, 200);
+        assert.equal(response.headers.get("content-type"), "application/zip");
+        assert.equal(response.headers.get("content-length"), String(metadata.sizeBytes));
+        assert.equal(
+            response.headers.get("content-disposition"),
+            `attachment; filename="${ZIP}"`
+        );
+        assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+        const archive = Buffer.from(await response.arrayBuffer());
+        assert.deepEqual(archive, readFileSync(join(directory, ZIP)));
+        const sha256 = createHash("sha256").update(archive).digest("hex");
+        assert.equal(sha256, metadata.sha256);
+        assert.ok(html.includes(`<code>${sha256}</code>`));
+
+        const head = await request(DOWNLOAD_PATH, { method: "HEAD" });
+        assert.equal(head.status, 200);
+        assert.equal(head.headers.get("content-length"), String(archive.length));
+        assert.equal(await head.text(), "");
+
+        for (const path of [
+            "/assets/releases/",
+            "/assets/releases/HKC-StreamConnect-Backend-0.1.0-beta.4-rc.1.zip",
+            "/assets/releases/deployment-manifest.json",
+            `${DOWNLOAD_PATH}?download=1`,
+            `/assets/releases/%48${ZIP.slice(1)}`
+        ]) {
+            assert.equal((await request(path)).status, 404, path);
+        }
+        assert.equal((await request(DOWNLOAD_PATH, { method: "POST" })).status, 404);
+        const status = await new Promise((resolve, reject) => {
+            httpGet(`${base}${DOWNLOAD_PATH}`, {
+                headers: { Host: "streamconnect.hundekuchenlive.de" }
+            }, response => {
+                response.resume();
+                resolve(response.statusCode);
+            }).on("error", reject);
+        });
+        assert.equal(status, 404);
+    }, {
+        publicOrigin: "http://127.0.0.1",
+        localReleaseDirectory: directory
     });
 });
 

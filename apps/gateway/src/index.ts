@@ -360,6 +360,7 @@ async function main(): Promise<void> {
                 publicOrigin: ownerConfig.publicOrigin,
                 redirectUri: ownerConfig.redirectUri,
                 port: ownerConfig.port,
+                localReleaseDirectory: process.env.GATEWAY_LOCAL_RELEASE_DIR,
                 oauth: new OwnerTwitchClient({
                     clientId: ownerConfig.clientId,
                     clientSecret: ownerConfig.clientSecret,

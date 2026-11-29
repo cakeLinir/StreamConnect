@@ -12,10 +12,19 @@ import { OwnerTwitchClient } from "./owner-twitch-client.js";
 import type { ChannelRegistryStore } from "./channel-registry-store.js";
 import {
     OWNER_DASHBOARD_HTML,
-    OWNER_LANDING_HTML,
     OWNER_PORTAL_CSS,
     OWNER_PORTAL_JS
 } from "./owner-portal.js";
+import {
+    PRODUCT_PATH,
+    PRODUCT_PORTAL_CSS,
+    renderProductPage
+} from "./product-portal.js";
+import {
+    DOWNLOAD_PATH,
+    METADATA_PATH,
+    loadReleasePreview
+} from "./public-release.js";
 
 const SESSION_AGE = 12 * 60 * 60;
 const STATE_AGE = 10 * 60;
@@ -55,6 +64,7 @@ export interface OwnerHttpServerOptions {
     ) => Promise<void>;
     onPublicationChanged?: (channelId: string) => void;
     secureCookies?: boolean;
+    localReleaseDirectory?: string;
 }
 
 function cookies(request: IncomingMessage): Map<string, string> {
@@ -103,7 +113,8 @@ function sendAsset(
     response: ServerResponse,
     status: number,
     contentType: string,
-    body: string
+    body: string | Buffer | undefined,
+    additionalHeaders: Record<string, string | number> = {}
 ): void {
     response.writeHead(status, {
         "Content-Type": contentType,
@@ -113,7 +124,8 @@ function sendAsset(
         "X-Frame-Options": "DENY",
         "Content-Security-Policy": PORTAL_CSP,
         "Cross-Origin-Opener-Policy": "same-origin",
-        "Permissions-Policy": "camera=(), microphone=(), geolocation=()"
+        "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+        ...additionalHeaders
     });
     response.end(body);
 }
@@ -230,6 +242,13 @@ export async function startOwnerHttpServer(
         throw new Error("Invalid owner HTTP port.");
     }
 
+    const releasePreview =
+        options.localReleaseDirectory &&
+        origin.protocol === "http:" &&
+        process.env.NODE_ENV !== "production"
+            ? await loadReleasePreview(options.localReleaseDirectory)
+            : undefined;
+
     const pendingBindings = new Map<
         string,
         { digest: Buffer; expiresAt: number }
@@ -266,12 +285,46 @@ export async function startOwnerHttpServer(
         request: IncomingMessage,
         response: ServerResponse
     ): Promise<void> {
+        const preview =
+            request.headers.host === origin.host ||
+            request.headers.host === `${origin.hostname}:${request.socket.localPort}`
+                ? releasePreview
+                : undefined;
+
+        const method = request.method ?? "";
+        if (preview && (method === "GET" || method === "HEAD")) {
+            if (request.url === DOWNLOAD_PATH) {
+                sendAsset(
+                    response,
+                    200,
+                    "application/zip",
+                    method === "GET" ? preview.zip : undefined,
+                    {
+                        "Content-Disposition": `attachment; filename="${preview.metadata.fileName}"`,
+                        "Content-Length": preview.metadata.sizeBytes
+                    }
+                );
+                return;
+            }
+
+            if (request.url === METADATA_PATH) {
+                const metadata = JSON.stringify(preview.metadata);
+                sendAsset(
+                    response,
+                    200,
+                    "application/json; charset=utf-8",
+                    method === "GET" ? metadata : undefined,
+                    { "Content-Length": Buffer.byteLength(metadata) }
+                );
+                return;
+            }
+        }
+
         const url = new URL(
             request.url ?? "/",
             "http://127.0.0.1"
         );
 
-        const method = request.method ?? "";
         const jar = cookies(request);
 
         if (
@@ -435,7 +488,7 @@ export async function startOwnerHttpServer(
                 response,
                 200,
                 "text/css; charset=utf-8",
-                OWNER_PORTAL_CSS
+                OWNER_PORTAL_CSS + PRODUCT_PORTAL_CSS
             );
             return;
         }
@@ -453,6 +506,16 @@ export async function startOwnerHttpServer(
         const token = jar.get(sessionCookieName(secure)) ?? "";
         const identity = options.sessions.get(token);
 
+        if (method === "GET" && url.pathname === PRODUCT_PATH) {
+            sendAsset(
+                response,
+                200,
+                "text/html; charset=utf-8",
+                renderProductPage(preview?.metadata, Boolean(identity))
+            );
+            return;
+        }
+
         if (method === "GET" && url.pathname === "/") {
             if (identity) {
                 response.writeHead(302, {
@@ -466,7 +529,7 @@ export async function startOwnerHttpServer(
                     response,
                     200,
                     "text/html; charset=utf-8",
-                    OWNER_LANDING_HTML
+                    renderProductPage(preview?.metadata, false)
                 );
             }
             return;
