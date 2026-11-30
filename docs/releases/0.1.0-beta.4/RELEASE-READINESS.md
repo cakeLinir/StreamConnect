@@ -10,6 +10,7 @@ Prüfobjekt erhalten. RC.2 ist der separate lokale Kandidat für die Gateway-
 | --- | --- | --- |
 | Identität und Inhalt der RC.1-Pakete | PASS | ZIP-Prüfsummen, Dateihashes, Manifeste und Komponentenbasis sind im historischen Abnahmebericht belegt. |
 | Lokaler RC.1-Chatfluss mit zwei Konten | PASS | Synthetisches EventSub bis zum HUD-WebSocket samt SQLite- und ACK-Nachweis. Öffentliche und private Kanäle, Auswahl und Replay geprüft. |
+| Gezielte Abnahme der gepackten RC.2-Dateien | PASS (lokal) | Opt-out, Replay-Schutz, Kanallöschung, bestätigter Widerruf im Twitch-Testsystem sowie Weiterbetrieb der zweiten Autorisierung. Bytegleiche Client-DLL authentifizierte sich gegen RC.2. [Paketprüfung](PRIVACY-RC2-VERIFICATION.md) |
 | RC.1-Clientfilter, Registrierung und Beta.3-Update außerhalb des Spiels | PASS | Vorliegender lokaler Nachweis mit den paketierten DLLs. Registrierung aus leerem Profil, ursprüngliche Geräteidentität und vier Dateien beim Update belegt. |
 | Manuelle Spielabnahme | PASS (Betreiber) | 22/22 für den historischen RC.1-Teststand. |
 | Produktive Live-Twitch-Abnahme | PASS (Betreiber) | 11/11, 17 Token-Erneuerungen über drei Konten und 90 erfolgreiche Validierungen. |
@@ -64,11 +65,14 @@ Entwürfe und Betreiberunterlagen des Arbeitsstands für RC.2. Die
 historische Spielabnahme bleibt Evidenz für die bytegleiche Client-DLL
 und ihren damaligen Backend-Teststand.
 
+Der Paketierer für diesen Stand wird im sauberen Worktree am
+Paketquellcommit mit `python scripts/package-community-privacy-rc.py`
+ausgeführt. Er prüft die vorhandenen RC.1-ZIPs und erwartet ein neues
+RC.2-Ausgabeverzeichnis. Der historische RC.1-Paketquellstand bleibt
+`5767406e756e095656e3b118a23dadbd39e7c627`.
+
 ## Voraussetzungen für Phase 8.5
 
-- Die neuen Gateway-Funktionen mit den tatsächlich paketierten RC.2-
-  Dateien in isolierter Umgebung belegen. RC.1-Prüfsummen und
-  bytegleiche Client-DLL in den getrennten Manifesten erhalten.
 - Den Widerspruch im automatischen und manuellen Chatnachweis nach
   Neustart anhand zeitlich zuordenbarer Evidenz klären. Die akzeptierte
   ACK-Einschränkung weiter überwachen.
