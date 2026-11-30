@@ -609,6 +609,16 @@ export async function startBridgeServer():
                         )
                     });
 
+                    if (storeResult.suppressed) {
+                        ws.send(envelope("bridge.ack", {
+                            acknowledgedMessageId: message.messageId,
+                            eventSubMessageId,
+                            accepted: true,
+                            reason: null
+                        }));
+                        return;
+                    }
+
                     // Recover failed fan-out only while the original
                     // persisted chat message is still available.
                     // A retained deduplication ID alone is not enough.

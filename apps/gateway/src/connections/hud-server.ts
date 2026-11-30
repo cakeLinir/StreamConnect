@@ -1126,6 +1126,19 @@ export async function startHudServer(options: HudServerOptions) {
         }
     }
 
+    function retireDeletedChat(): void {
+        if (!options.messageStore) return;
+        for (const [ws, attempts] of sessionAttemptCounts) {
+            const identity = authenticated.get(ws);
+            if (!identity) continue;
+            for (const [messageId, attempt] of attempts) {
+                if (!options.messageStore.getMessage(attempt.eventSubMessageId)) {
+                    retireTerminalSessionAttempt(ws, identity.recipientId, messageId, attempt);
+                }
+            }
+        }
+    }
+
     server.on("upgrade", (request, socket, head) => {
         if (request.url !== "/hud") {
             socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
@@ -1251,6 +1264,16 @@ export async function startHudServer(options: HudServerOptions) {
                 ) {
                     ws.close(1008, "Device authorization expired");
                     return;
+                }
+                if (
+                    currentIdentity.kind === "device" &&
+                    (
+                        (state === "AUTHENTICATED" && message.type === "client.hello") ||
+                        (state === "READY" && message.type !== "auth.authenticate" &&
+                            message.type !== "client.hello")
+                    )
+                ) {
+                    options.deviceStore?.recordActivity(currentIdentity.recipientId);
                 }
             }
 
@@ -1710,9 +1733,18 @@ export async function startHudServer(options: HudServerOptions) {
     });
 
     let lastTerminalAttemptCleanup = 0;
+    let lastActivityFlush = Date.now();
 
     const identityCheckTimer = setInterval(() => {
         const now = Date.now();
+        if (options.deviceStore && now - lastActivityFlush >= 60_000) {
+            lastActivityFlush = now;
+            try {
+                options.deviceStore.flushActivity();
+            } catch {
+                console.error("[HUD] Device activity flush failed.");
+            }
+        }
 
         if (
             options.messageStore &&
@@ -1788,6 +1820,7 @@ export async function startHudServer(options: HudServerOptions) {
         getActiveChannels,
         deliverPending,
         refreshChannelPublication,
+        retireDeletedChat,
         getOperationalCounts() {
             const devices = new Set<string>();
             let authenticatedOpen = 0;

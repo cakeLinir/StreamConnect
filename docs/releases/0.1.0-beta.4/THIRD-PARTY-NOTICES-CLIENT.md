@@ -1,6 +1,6 @@
 # Urheberrechts- und Drittanbieterhinweise zum Client
 
-HKC StreamConnect Community Edition · Client 0.1.0-beta.4 · Release Candidate 0.1.0-beta.4-rc.1
+HKC StreamConnect Community Edition · Client 0.1.0-beta.4 · Release Candidate 0.1.0-beta.4-rc.2
 
 Das Urheberrecht an den proprietären Bestandteilen von HKC StreamConnect liegt bei Justin Barth, © 2026. Die Rechte der jeweiligen Inhaber an separat bezogenen Drittanbieterkomponenten und die Rechte aus ihren Lizenzbedingungen bleiben unberührt. [Urheberrechtshinweis](../../../LICENSE)
 

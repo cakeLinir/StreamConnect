@@ -11,6 +11,8 @@ import { dirname, resolve } from "node:path";
 
 const DEFAULT_CREDENTIAL_TTL_MS =
     365 * 24 * 60 * 60 * 1000;
+export const DEVICE_INACTIVITY_MS =
+    365 * 24 * 60 * 60 * 1000;
 
 export interface RegisteredDevice {
     deviceId: string;
@@ -32,6 +34,7 @@ interface DeviceRow extends DeviceIdentity {
 
 export class DeviceStore {
     private readonly db: DatabaseSync;
+    private readonly pendingActivity = new Map<string, number>();
 
     constructor(
         databasePath: string,
@@ -74,6 +77,8 @@ export class DeviceStore {
 
             CREATE INDEX IF NOT EXISTS idx_hud_devices_revoked
             ON hud_devices(revoked_at);
+            CREATE INDEX IF NOT EXISTS idx_hud_devices_last_seen
+            ON hud_devices(last_seen_at);
         `);
     }
 
@@ -155,22 +160,23 @@ export class DeviceStore {
             return null;
         }
 
-        const result = this.db.prepare(`
+        const updated = this.db.prepare(`
             UPDATE hud_devices
-            SET last_seen_at = ?
+            SET last_seen_at = MAX(last_seen_at, ?)
             WHERE device_id = ?
               AND revoked_at IS NULL
               AND expires_at > ?
-        `).run(now, deviceId, now);
+            RETURNING last_seen_at AS lastSeenAt
+        `).get(now, deviceId, now) as { lastSeenAt: number } | undefined;
 
-        if (result.changes !== 1) {
+        if (!updated) {
             return null;
         }
 
         return {
             deviceId: row.deviceId,
             createdAt: row.createdAt,
-            lastSeenAt: now,
+            lastSeenAt: updated.lastSeenAt,
             expiresAt: row.expiresAt,
             revokedAt: null
         };
@@ -221,8 +227,46 @@ export class DeviceStore {
         return result.changes === 1;
     }
 
+    // The HUD records observed activity after checking session identity.
+    // Persist it in batches to keep SQLite writes off the chat ACK path.
+    recordActivity(deviceId: string): void {
+        const now = this.now();
+        const previous = this.pendingActivity.get(deviceId);
+        if (previous === undefined || previous < now) {
+            this.pendingActivity.set(deviceId, now);
+        }
+    }
+
+    flushActivity(): void {
+        if (this.pendingActivity.size === 0) return;
+
+        this.db.exec("BEGIN IMMEDIATE");
+        try {
+            const update = this.db.prepare(`
+                UPDATE hud_devices
+                SET last_seen_at = ?
+                WHERE device_id = ?
+                  AND last_seen_at < ?
+                  AND expires_at > ?
+                  AND (revoked_at IS NULL OR revoked_at > ?)
+            `);
+            for (const [deviceId, usedAt] of this.pendingActivity) {
+                update.run(usedAt, deviceId, usedAt, usedAt, usedAt);
+            }
+            this.db.exec("COMMIT");
+            this.pendingActivity.clear();
+        } catch (error) {
+            this.db.exec("ROLLBACK");
+            throw error;
+        }
+    }
+
     close(): void {
-        this.db.close();
+        try {
+            this.flushActivity();
+        } finally {
+            this.db.close();
+        }
     }
 
     private read(deviceId: string): DeviceRow | null {

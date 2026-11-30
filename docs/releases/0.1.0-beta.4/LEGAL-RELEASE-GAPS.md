@@ -1,30 +1,62 @@
-# Betreiberangaben vor der öffentlichen Freigabe
+# Rechtliche und organisatorische Freigabepunkte
 
-**Status OPEN.** Die vollständigen Entwürfe stehen im [Nutzungsentwurf](../../../EULA.md) und in den [Datenschutzinformationen](PRIVACY-DRAFT.md). Die Betreiberangaben und die ausdrückliche Freigabe stehen aus.
+**Status OPEN.** Hundekuchenlive hat Anbieter, Kontakte, Infrastruktur,
+Bezugswege und Löschregeln benannt. Die Rechtsentwürfe und die
+Einzelfallbewertung der Verarbeitung warten auf Freigabe.
+[Nutzungsentwurf](../../../EULA.md) · [Datenschutzentwurf](PRIVACY-DRAFT.md)
 
-| Bereich | Noch zu ergänzen oder zu bestätigen |
+## Bestätigte Betreiberangaben
+
+| Bereich | Betreiberangabe |
 | --- | --- |
-| Anbieter und Verantwortlicher | Anbietername für die öffentliche Produktseite, gegebenenfalls Rechtsform und Vertretung, zustellfähige Anschrift, freigegebene Kontaktangaben für rechtliche und Datenschutzanfragen sowie, falls einschlägig, Datenschutzbeauftragte oder Vertretung. Der im Nutzungsentwurf benannte Rechteinhaber ersetzt die Betreiberangaben nicht. |
-| Rechtsdokumente | Gültigkeitsbeginn der Nutzungsbedingungen, Datum und Version der Datenschutzinformationen, Betreiberfreigabe der endgültigen Fassungen und Ort der Veröffentlichung. |
-| Bezugs- und Supportwege | Autorisierung der vorgesehenen Website, Bestätigung des offiziellen Discord-Kanals und seiner öffentlichen Adresse sowie Angaben zu tatsächlich verwendeten Support-Kontaktwegen und zu deren Datenverarbeitung. |
-| Zwecke und Grundlagen | Rechtsgrundlagen je Verarbeitung, gegebenenfalls die verfolgten berechtigten Interessen, erforderliche und optionale Angaben samt Folgen einer Nichtbereitstellung. Für von Twitch erhaltene Chat- und Kontodaten die Datenquelle und Kategorien im endgültigen Text abbilden. |
-| Beteiligte Stellen und Übermittlungen | Hosting, Proxy, Betrieb, Sicherungen und Support anhand der tatsächlich eingesetzten Anbieter, Zugriffsrollen, Empfänger, Speicherorte und gegebenenfalls Drittlandübermittlungen und Schutzmechanismen beschreiben. Die Verarbeitung durch Twitch gesondert einordnen. |
-| Rechte und Ansprechpartner | Zuständige Datenschutzaufsicht, Kontaktweg und Ablauf für Betroffenenanfragen, Rechte und gegebenenfalls Widerrufsmöglichkeiten abhängig von der festgelegten Rechtsgrundlage. |
-| Aufbewahrung und Löschung | Wirksame Gateway-Werte verifizieren und Löschpraxis für dauerhaft gespeicherte Anwendungsdatensätze, Betriebs- und Proxyprotokolle, Sicherungen sowie Supportfälle festhalten. |
-| Distribution und Drittanbieter | Autorisierte Weitergabe des proprietären Clientpakets und die Hinweise zu referenzierten Spielkomponenten, Twitch und Distributionsbedingungen final prüfen. |
+| Betreiber und Rechteinhaber | Justin Barth, Geschäftsbezeichnung Hundekuchenlive. Die angegebene Impressumsseite war öffentlich erreichbar und nennt Justin Barth. |
+| Kontakt | Support business@hundekuchenlive.de, Datenschutz privacy@hundekuchenlive.de, rechtliche Anfragen legal@hundekuchenlive.de, Systemnachrichten no-reply@hundekuchenlive.de. |
+| Hosting | Hetzner Online GmbH, Standort Nürnberg. AVV laut Betreiber abgeschlossen. Hetzner-eigene Backups und Snapshots laut Betreiber deaktiviert. |
+| E-Mail und Support | IONOS-E-Mail-Hosting. Hundekuchenlive-Discord und Supportadresse für Anfragen. |
+| Autorisierte Vertriebskanäle | Eigene StreamConnect-Website und durch Hundekuchenlive autorisierte Discord-Dateianhänge für freigegebene Pakete. Drittanbieter-Modportale sind ausgeschlossen. |
 
-[Art. 13 und 14 Datenschutz-Grundverordnung](https://eur-lex.europa.eu/eli/reg/2016/679/oj/deu/pdf)
+[Impressum](https://hundekuchenlive.de/impressum/) · [StreamConnect-Website](https://streamconnect.hundekuchenlive.de) · [Discord](https://discord.hundekuchenlive.de)
 
-## Aufbewahrungswerte aus dem Programmstand
+## Prüfung vor der öffentlichen Freigabe
 
-Gateway Beta.2 und Beta.4-RC.1 verwenden denselben Quellstand für die Aufbewahrungslogik. Die Standardwerte und Validierungsgrenzen beziehen sich auf den geprüften Programmstand. Die tatsächlichen Startwerte auf dem VPS bleiben offen. [Lesende Bestätigung aus dem Produktionskontext](PRODUCTION-DIAGNOSTICS.md#wirksame-gateway-aufbewahrung-prüfen)
-
-| Datenbereich | Verhalten |
+| Bereich | Offener Nachweis |
 | --- | --- |
-| Chat und zugehörige Zustellungen | Standardmäßig 24 Stunden ab Erfassung am Gateway. `GATEWAY_CHAT_RETENTION_HOURS` akzeptiert 1–168 Stunden. |
-| EventSub-Deduplizierung | Standardmäßig 7 Tage ab Erstverarbeitung. `GATEWAY_DEDUP_RETENTION_DAYS` akzeptiert 1–365 Tage und muss mindestens der Chatfrist entsprechen. Eine Kennung wird erst entfernt, wenn die zugehörige Chatzeile fehlt. |
-| Durchlauf der SQLite-Bereinigung | Beim Gateway-Start und danach standardmäßig alle 60 Minuten. `GATEWAY_RETENTION_INTERVAL_MINUTES` akzeptiert 1–1440 Minuten. Die Frist bestimmt das Löschalter, die Bereinigung den Zeitpunkt der Entfernung. |
-| Geräte-API, Tickets und OAuth | IP-/Geräte-Limits haben ein rollendes 60-Sekunden-Fenster. Der Prozess prüft die Bereinigung im Minutentakt. HUD-Tickets gelten 60 Sekunden, die beiden OAuth-Zustände 10 Minuten. Die Creator-Sitzung gilt 12 Stunden. Abgelaufene Sitzungseinträge entfernt der Store bei einer neuen Sitzung oder beim Zugriff auf den abgelaufenen Eintrag. |
-| Geräte, Kanalregister und ältere HUD-Daten | Geräte-Credentials gelten 365 Tage ab Ausstellung. Der Ablauf oder Widerruf ist keine Löschfrist für den Geräte-Datensatz. Für Geräte-Datensätze und Kanalregistrierungen gibt es keine zeitgesteuerte Löschung. Regeln und Kanalberechtigungen des älteren HUD-Schnittstellenpfads werden durch explizite Löschung oder Widerruf entfernt. Der Betreiber ergänzt die Aufbewahrungs- und Löschpraxis für darüber hinaus verbleibende Datensätze. |
-| Verschlüsselte Chat-Autorisierung | Der aktive Bestand dient der laufenden Autorisierung und Erneuerung. Ein erfolgreicher Disconnect entfernt den betreffenden Datensatz aus dem aktiven Bestand. Der Betreiber bestätigt die Praxis für Vorgängerstufen und Sicherungen. |
-| Lokale Daten, Protokolle und Sicherungen | Die Anwendung gibt keine einheitliche Löschfrist für lokale Einstellungen und Credentials, Supervisor-/Proxy-/Betriebsprotokolle und Backups vor. Das Betriebsteam muss die Speicherorte, Rotation, Zugriffsbeschränkungen und Löschfristen auf dem VPS und bei beteiligten Anbietern bestätigen. |
+| Impressum4u und Anschrift | Das veröffentlichte Impressum nennt Impressum4u. Vertragsumfang für StreamConnect, die wirksam nutzbare Postanschrift und gegebenenfalls die Rolle des Anbieters bestätigen. |
+| Datenschutzaufsicht | Geschäftsniederlassung des Verantwortlichen bestätigen. Für eine nichtöffentliche Stelle in Bayern ist das Bayerische Landesamt für Datenschutzaufsicht die Prüfposition. Der Serverstandort Nürnberg und eine Zustelladresse genügen für die Zuordnung nicht. Bei einer anderen Niederlassung die dort einschlägige Zuständigkeit prüfen. |
+| Auftragsverarbeitung und Empfänger | Hetzner-Vertragsumfang und Unterauftragnehmer mit dem Betreiberbeleg abgleichen. Genaues IONOS-Produkt, Vertrag, AVV-Umfang und Speicher-/Löschverhalten prüfen. IONOS beschreibt die AVV-Einbindung allgemein. Die Angaben erlauben noch keine Bestätigung des konkreten Vertrags. |
+| Twitch und Discord | Rollen, tatsächlich beteiligte Empfänger, Zugriffspfade, Länder und gegebenenfalls Garantien für Drittlandübermittlungen dokumentieren. Discord veröffentlicht eigene Angaben zu seinen Übermittlungen. Am 30.11.2026 gilt die Fassung vom 29.09.2025. Die auf der Hauptseite angekündigte Neufassung gilt ab 15.12.2026. Vor Veröffentlichung die dann wirksame Fassung prüfen. |
+| Rechtsgrundlagen und Transparenz | Je Zweck Art. 6 DSGVO und bei lit. f eine nachvollziehbare Interessenabwägung abschließen. Die Information auch für Twitch-Chatteilnehmer ohne StreamConnect-Konto nach Art. 14 prüfen. Technische OAuth-Freigabe und rechtliche Grundlage getrennt beurteilen. |
+| Betroffenenrechte und Betrieb | Zuständigkeit und sichere, fallbezogene Ablage aktivieren. Verifikation, Löschung, Auskunft, Sperrung, Empfängermitteilung und Restore-Kontrollen organisatorisch erproben. Den tatsächlichen Umfang von Proxy-Logs, Supportablagen, Sicherungen und deren Löschung bestätigen. |
+| Textfreigabe und Distribution | Gültigkeitsbeginn und veröffentlichte Fassungen festlegen. Rechte und Bedingungen für Client, Spielreferenzen und Verwendung des Twitch-Chats in den HUDs festhalten. Ausdrückliche rechtliche Freigabe und getrennte Release-Entscheidung stehen aus. |
+
+[DSGVO, Art. 5, 6, 12–14, 19, 28, Kapitel V und Art. 77](https://eur-lex.europa.eu/eli/reg/2016/679/oj/deu/pdf) · [BayLDA-Zuständigkeit](https://www.lda.bayern.de/de/aufgaben.html) · [IONOS-AVV](https://www.ionos.de/hilfe/index.php?id=3212) · [Hetzner-Datenschutzinformationen](https://docs.hetzner.com/de/general/company-and-policy/data-protection-at-hetzner/) · [Discord-Fassung seit 29.09.2025](https://discord.com/terms/privacy-policy-september-2025) · [Discord-Fassung ab 15.12.2026](https://discord.com/privacy)
+
+## Twitch-Vorgaben für diesen Dienst
+
+Die offizielle Entwicklervereinbarung wurde am 30. November 2026 geprüft.
+Teil VI und Schedule 1 C betreffen Zweckbindung, zulässige Offenlegung,
+Speicherung und Löschung von Twitch-Daten, unter anderem nach Widerruf,
+Berechtigungsreduktion oder Anfrage. Schedule 1 D.2 verlangt für Chat
+eine Bearbeitung von Aufbewahrungs-Opt-outs und Löschanfragen sowie eine
+Möglichkeit, die Chatkommunikation im Dienst zu unterbinden. Das HUD empfängt
+Twitch-Chat. Die betriebliche Sperre betrifft daher den StreamConnect-
+Empfangspfad, die Speicherung und Weiterleitung. [Twitch Developer Services Agreement](https://legal.twitch.com/legal/developer-agreement)
+
+**Offen vor der Freigabe:** Die Cache-Regel von Schedule 1 C nennt
+24 Stunden und knüpft diese Alternative an Bedingungen einschließlich
+des Ausschlusses weiterer Weitergabe. Der Versand an HUDs, die
+Speicherung autorisierter privater Kanäle, die knapp über 24 Stunden
+hinaus mögliche physische Verfügbarkeit bis zum nächsten Bereinigungslauf,
+die sieben Tage gespeicherten Deduplizierungskennungen und etwaige
+Twitch-Daten in Betriebssicherungen benötigen eine konkrete Prüfung.
+Die Produktivmessung 24 Stunden / 7 Tage / 60 Minuten belegt die
+technische Konfiguration. Sie belegt keine Zustimmung zu diesem
+Verwendungs- oder Distributionsmodell. Bei ausstehender Erlaubnis oder
+anderen Bedingungen Umfang und Laufzeiten vor Freigabe anpassen.
+[Twitch Developer Services Agreement, VI und Schedule 1 C/D.2](https://legal.twitch.com/legal/developer-agreement)
+
+Die vollständigen Datenflüsse und Prüfpositionen sind im internen
+[Verzeichnis der Datenverarbeitungen](PROCESSING-INVENTORY.md)
+beschrieben. Regeln, technische Nachweise und Betriebsschritte stehen
+im [Löschkonzept](DELETION-AND-RESTORE.md) und im
+[Verfahren für Betroffenenanfragen](DATA-SUBJECT-REQUESTS.md).

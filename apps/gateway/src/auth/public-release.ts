@@ -3,7 +3,7 @@ import { lstat, readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 export const RELEASE_VERSION = "0.1.0-beta.4";
-export const CANDIDATE_VERSION = "0.1.0-beta.4-rc.1";
+export const CANDIDATE_VERSION = "0.1.0-beta.4-rc.2";
 export const SUPPORTED_GAME_VERSION = "7 Days to Die 3.4.0 (b10)";
 export const CLIENT_ARCHIVE = `HKC-StreamConnect-Client-${CANDIDATE_VERSION}.zip`;
 export const RELEASE_METADATA_FILE = "release-metadata.json";

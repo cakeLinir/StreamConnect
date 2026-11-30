@@ -206,7 +206,9 @@ async function main(): Promise<void> {
         const tickets = new HudTicketStore();
 
         filters = new HudFilterStore(databasePath);
-        registry = new ChannelRegistryStore(databasePath);
+        const runtimeBridge = bridge;
+        const messages = bridge.messageStore;
+        registry = new ChannelRegistryStore(databasePath, id => !messages.isChannelRemoved(id));
 
         const activeChannelRegistry = registry;
 
@@ -238,6 +240,14 @@ async function main(): Promise<void> {
                 displayName,
                 ownerTwitchId
             );
+            const pause = messages.getPausedChannelCutoff(channelId);
+            if (pause) {
+                void runtimeBridge.getChatConnectionStatus(channelId).then(status => {
+                    if (status.authorized && !shuttingDown) messages.resumeChannel(channelId, pause);
+                }).catch(() => {
+                    console.warn("[Gateway] Channel privacy pause remains in effect.");
+                });
+            }
         });
 
 
@@ -276,32 +286,25 @@ async function main(): Promise<void> {
             port
         });
 
-        bridge.setChatAuthorizationRevokedHandler(twitchUserId => {
-            const channel = activeChannelRegistry.get(twitchUserId);
-            if (!channel?.isPublic) return;
+        const privacyHud = hud;
+        const pauseChannel = (twitchUserId: string) => {
+            if (messages.isChannelRemoved(twitchUserId)) return;
+            const deletedMessages = messages.applyPrivacyAction("pause-channel", twitchUserId);
+            privacyHud.refreshChannelPublication(twitchUserId);
+            if (deletedMessages > 0) privacyHud.retireDeletedChat();
+        };
 
-            const changed = activeChannelRegistry.setPublic(
-                channel.channelId,
-                twitchUserId,
-                false
-            );
-            if (changed) {
-                hud?.refreshChannelPublication(channel.channelId);
-            }
-        });
+        bridge.setChatAuthorizationRevokedHandler(pauseChannel);
 
         bridge.setChatAuthorizationSnapshotHandler(twitchUserIds => {
             const authorized = new Set(twitchUserIds);
             for (const channel of activeChannelRegistry.listPublic()) {
                 if (authorized.has(channel.ownerTwitchId)) continue;
-                const changed = activeChannelRegistry.setPublic(
-                    channel.channelId,
-                    channel.ownerTwitchId,
-                    false
-                );
-                if (changed) {
-                    hud?.refreshChannelPublication(channel.channelId);
-                }
+                pauseChannel(channel.ownerTwitchId);
+            }
+            for (const twitchUserId of authorized) {
+                const pause = messages.getPausedChannelCutoff(twitchUserId);
+                if (pause) messages.resumeChannel(twitchUserId, pause);
             }
         });
 
@@ -344,7 +347,29 @@ async function main(): Promise<void> {
                 tickets,
                 authorizations,
                 secret: adminSecret,
-                port: Number(adminPortRaw)
+                port: Number(adminPortRaw),
+                async applyPrivacyAction(action, twitchUserId) {
+                    const deletedMessages = messages.applyPrivacyAction(action, twitchUserId);
+                    if (action === "remove-channel") {
+                        privacyHud.refreshChannelPublication(twitchUserId);
+                    }
+                    if (deletedMessages > 0) privacyHud.retireDeletedChat();
+                    if (action !== "remove-channel") return { deletedMessages };
+
+                    const prior = messages.getChannelRevocationState(twitchUserId);
+                    if (prior) return { deletedMessages, remote: prior };
+                    try {
+                        const status = await runtimeBridge.getChatConnectionStatus(twitchUserId);
+                        if (status.authorized && messages.startChannelRevocation(twitchUserId)) {
+                            await runtimeBridge.disconnectChatAuthorization(twitchUserId);
+                            messages.confirmChannelRevocation(twitchUserId);
+                            return { deletedMessages, remote: "bridge-confirmed" };
+                        }
+                        return { deletedMessages, remote: "verification-required" };
+                    } catch {
+                        return { deletedMessages, remote: "verification-required" };
+                    }
+                }
             });
             console.log(`[Gateway] Local admin listening on http://127.0.0.1:${localAdmin.port}`);
         }
@@ -381,16 +406,14 @@ async function main(): Promise<void> {
                     if (!bridge) {
                         throw new Error("Bridge is unavailable.");
                     }
-                    return bridge.getChatConnectionStatus(
-                        twitchUserId
-                    );
+                    return bridge.getChatConnectionStatus(twitchUserId);
                 },
                 disconnectChatAuthorization(twitchUserId) {
                     if (!bridge) {
                         throw new Error("Bridge is unavailable.");
                     }
-                    return bridge.disconnectChatAuthorization(
-                        twitchUserId
+                    return bridge.disconnectChatAuthorization(twitchUserId).then(
+                        () => pauseChannel(twitchUserId)
                     );
                 },
                 onPublicationChanged(channelId) {
@@ -419,7 +442,8 @@ async function main(): Promise<void> {
         // start() performs the initial cleanup before scheduling.
         retention = new RetentionService(
             databasePath,
-            retentionPolicy
+            retentionPolicy,
+            devices
         );
 
         retention.start();

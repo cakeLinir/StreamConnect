@@ -14,7 +14,14 @@ export interface StoredChatMessage {
 export interface StoreResult {
     stored: boolean;
     duplicate: boolean;
+    suppressed?: true;
 }
+
+export type PrivacyAction =
+    | "erase-author"
+    | "opt-out-author"
+    | "remove-channel"
+    | "pause-channel";
 
 export interface PendingChatMessage {
     eventSubMessageId: string;
@@ -38,9 +45,10 @@ export interface StoredChatMessageRecord {
 
 export class MessageStore {
     private readonly db: DatabaseSync;
+    private readonly policy = readRetentionPolicy();
 
     private readonly chatRetentionMs =
-        readRetentionPolicy().chatRetentionHours *
+        this.policy.chatRetentionHours *
         60 * 60 * 1000;
 
     private chatCutoff(): string {
@@ -62,6 +70,7 @@ export class MessageStore {
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = FULL;
             PRAGMA busy_timeout = 5000;
+            PRAGMA foreign_keys = ON;
 
             CREATE TABLE IF NOT EXISTS incoming_chat_messages (
                 eventsub_message_id TEXT PRIMARY KEY,
@@ -85,6 +94,19 @@ export class MessageStore {
 
             CREATE INDEX IF NOT EXISTS idx_eventsub_deduplication_seen
             ON eventsub_deduplication(first_seen_at);
+
+            CREATE TABLE IF NOT EXISTS privacy_subjects (
+                mode TEXT NOT NULL CHECK (
+                    mode IN ('opt-out-author', 'erase-author', 'remove-channel', 'pause-channel', 'channel-cutoff')
+                ),
+                twitch_user_id TEXT NOT NULL,
+                cutoff TEXT NOT NULL,
+                expires_at TEXT,
+                remote_state TEXT CHECK (remote_state IN ('verification-required', 'bridge-confirmed')),
+                PRIMARY KEY (mode, twitch_user_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_privacy_subject_expiry
+            ON privacy_subjects(expires_at) WHERE expires_at IS NOT NULL;
         `);
 
         const columns = this.db.prepare(
@@ -149,6 +171,10 @@ export class MessageStore {
         this.db.exec("BEGIN IMMEDIATE");
 
         try {
+            if (this.isSuppressed(message.payloadJson, channelId, receivedAt)) {
+                this.db.exec("COMMIT");
+                return { stored: false, duplicate: false, suppressed: true };
+            }
             const deduplication = this.db.prepare(`
                 INSERT INTO eventsub_deduplication (
                     eventsub_message_id,
@@ -201,6 +227,179 @@ export class MessageStore {
                 stored: true,
                 duplicate: false
             };
+        } catch (error) {
+            this.db.exec("ROLLBACK");
+            throw error;
+        }
+    }
+
+    private isSuppressed(payload: string, channelId: string | null, receivedAt: string): boolean {
+        return this.db.prepare(`
+            SELECT 1 FROM privacy_subjects AS p
+            WHERE
+                (p.mode IN ('remove-channel', 'pause-channel')
+                    AND p.twitch_user_id = COALESCE(?, json_extract(?, '$.channel.id')))
+                OR (p.mode = 'channel-cutoff'
+                    AND p.twitch_user_id = COALESCE(?, json_extract(?, '$.channel.id'))
+                    AND p.expires_at > ?
+                    AND COALESCE(julianday(json_extract(?, '$.sentAt')) <= julianday(p.cutoff), 1))
+                OR (
+                    p.mode IN ('opt-out-author', 'erase-author')
+                    AND (
+                        p.twitch_user_id = json_extract(?, '$.author.id')
+                        OR EXISTS (
+                            SELECT 1 FROM json_each(?, '$.fragments') AS f
+                            WHERE f.type = 'object'
+                                AND json_extract(f.value, '$.type') = 'mention'
+                                AND json_extract(f.value, '$.userId') = p.twitch_user_id
+                        )
+                    )
+                    AND (
+                        p.expires_at IS NULL OR (
+                            p.expires_at > ?
+                            AND COALESCE(julianday(json_extract(?, '$.sentAt')) <= julianday(p.cutoff), 1)
+                        )
+                    )
+                )
+            LIMIT 1
+        `).get(channelId, payload, channelId, payload, receivedAt, payload,
+            payload, payload, receivedAt, payload) !== undefined;
+    }
+
+    isChannelRemoved(twitchUserId: string): boolean {
+        return this.db.prepare(`
+            SELECT 1 FROM privacy_subjects
+            WHERE mode = 'remove-channel' AND twitch_user_id = ?
+        `).get(twitchUserId) !== undefined;
+    }
+
+    getPausedChannelCutoff(twitchUserId: string): string | undefined {
+        const row = this.db.prepare(`
+            SELECT cutoff FROM privacy_subjects
+            WHERE mode = 'pause-channel' AND twitch_user_id = ?
+        `).get(twitchUserId) as { cutoff: string } | undefined;
+        return row?.cutoff;
+    }
+
+    resumeChannel(twitchUserId: string, pausedAt: string): void {
+        this.db.exec("BEGIN IMMEDIATE");
+        try {
+            const updated = this.db.prepare(`
+                DELETE FROM privacy_subjects
+                WHERE mode = 'pause-channel' AND twitch_user_id = ? AND cutoff = ?
+            `).run(twitchUserId, pausedAt);
+            if (updated.changes !== 0) {
+                const now = new Date();
+                this.db.prepare(`
+                    INSERT INTO privacy_subjects (mode, twitch_user_id, cutoff, expires_at)
+                    VALUES ('channel-cutoff', ?, ?, ?)
+                    ON CONFLICT(mode, twitch_user_id) DO UPDATE SET
+                        cutoff = excluded.cutoff, expires_at = excluded.expires_at
+                `).run(twitchUserId, now.toISOString(), this.privacyCutoffExpiry(now));
+            }
+            this.db.exec("COMMIT");
+        } catch (error) {
+            this.db.exec("ROLLBACK");
+            throw error;
+        }
+    }
+
+    private privacyCutoffExpiry(now: Date): string {
+        return new Date(now.getTime() + this.policy.dedupRetentionDays * 86400000).toISOString();
+    }
+
+    getChannelRevocationState(twitchUserId: string): string | null {
+        const row = this.db.prepare(`
+            SELECT remote_state AS state FROM privacy_subjects
+            WHERE mode = 'remove-channel' AND twitch_user_id = ?
+        `).get(twitchUserId) as { state: string | null } | undefined;
+        return row?.state ?? null;
+    }
+
+    startChannelRevocation(twitchUserId: string): boolean {
+        const updated = this.db.prepare(`
+            UPDATE privacy_subjects SET remote_state = 'verification-required'
+            WHERE mode = 'remove-channel' AND twitch_user_id = ? AND remote_state IS NULL
+        `).run(twitchUserId);
+        return updated.changes === 1;
+    }
+
+    confirmChannelRevocation(twitchUserId: string): void {
+        this.db.prepare(`
+            UPDATE privacy_subjects SET remote_state = 'bridge-confirmed'
+            WHERE mode = 'remove-channel' AND twitch_user_id = ?
+        `).run(twitchUserId);
+    }
+
+    applyPrivacyAction(action: PrivacyAction, twitchUserId: string): number {
+        if (!/^[1-9][0-9]{0,31}$/.test(twitchUserId)) {
+            throw new Error("Verified Twitch user ID is required.");
+        }
+        const now = new Date();
+        const cutoff = now.toISOString();
+        const expiry = action === "erase-author"
+            ? this.privacyCutoffExpiry(now)
+            : null;
+        const channel = action === "remove-channel" || action === "pause-channel";
+        const target = channel
+            ? "COALESCE(channel_id, json_extract(payload_json, '$.channel.id')) = $subject"
+            : `(json_extract(payload_json, '$.author.id') = $subject
+                OR EXISTS (
+                    SELECT 1 FROM json_each(payload_json, '$.fragments') AS f
+                    WHERE f.type = 'object' AND json_extract(f.value, '$.type') = 'mention'
+                        AND json_extract(f.value, '$.userId') = $subject
+                ))`;
+        const tableExists = this.db.prepare(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?"
+        );
+        this.db.exec("PRAGMA secure_delete = ON; BEGIN IMMEDIATE;");
+        try {
+            this.db.prepare(`
+                INSERT INTO privacy_subjects (mode, twitch_user_id, cutoff, expires_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(mode, twitch_user_id) DO UPDATE SET
+                    cutoff = excluded.cutoff, expires_at = excluded.expires_at
+            `).run(action, twitchUserId, cutoff, expiry);
+            const selected = `
+                SELECT eventsub_message_id FROM incoming_chat_messages
+                WHERE CASE WHEN json_valid(payload_json) THEN (${target}) ELSE 0 END
+            `;
+            const param = { $subject: twitchUserId };
+            if (tableExists.get("hud_message_deliveries")) {
+                this.db.prepare(`
+                    DELETE FROM hud_message_deliveries WHERE eventsub_message_id IN (${selected})
+                `).run(param);
+            }
+            this.db.prepare(`
+                DELETE FROM eventsub_deduplication WHERE eventsub_message_id IN (${selected})
+            `).run(param);
+            const result = this.db.prepare(`
+                DELETE FROM incoming_chat_messages WHERE eventsub_message_id IN (${selected})
+            `).run(param);
+            if (channel && tableExists.get("twitch_channel_registry")) {
+                const statement = action === "remove-channel"
+                    ? "DELETE FROM twitch_channel_registry WHERE channel_id = ?"
+                    : `UPDATE twitch_channel_registry SET is_public = 0,
+                        publication_generation = publication_generation + 1
+                        WHERE channel_id = ? AND is_public = 1`;
+                this.db.prepare(statement).run(twitchUserId);
+            }
+            if (action === "remove-channel") {
+                for (const [table, column] of [
+                    ["owner_sessions", "twitch_user_id"],
+                    ["hud_channel_authorizations", "channel_id"],
+                    ["hud_excluded_users", "channel_id"]
+                ]) {
+                    if (tableExists.get(table)) {
+                        this.db.prepare(`DELETE FROM ${table} WHERE ${column} = ?`).run(twitchUserId);
+                    }
+                }
+                this.db.prepare(`
+                    DELETE FROM privacy_subjects WHERE mode IN ('pause-channel', 'channel-cutoff') AND twitch_user_id = ?
+                `).run(twitchUserId);
+            }
+            this.db.exec("COMMIT");
+            return Number(result.changes);
         } catch (error) {
             this.db.exec("ROLLBACK");
             throw error;

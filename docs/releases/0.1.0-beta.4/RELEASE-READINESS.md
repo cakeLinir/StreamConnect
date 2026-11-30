@@ -1,102 +1,83 @@
-# Release-Übergabe für 0.1.0-beta.4-rc.1
+# Release-Readiness für HKC StreamConnect 0.1.0-beta.4
 
-Interne Betreiberunterlage für den lokalen Release Candidate. Zielrelease ist
-`0.1.0-beta.4`. Website und Discord sind vorgeschlagene Bezugs- und Supportwege,
-bis der Betreiber sie freigibt.
+**Keine Freigabe für Phase 8.5.** RC.1 bleibt als abgeschlossenes historisches
+Prüfobjekt erhalten. RC.2 ist der separate lokale Kandidat für die Gateway-
+Änderungen aus Phase 8.4.5. [Historische RC.1-Abnahme](ACCEPTANCE-REPORT.md) · [Spätere Betreiberbefunde](OPERATOR-ACCEPTANCE-8.4.5.md)
 
-## Release-Entscheidung nach den lokalen Prüfungen
+## Integrierte Abnahme und Betrieb
 
-**Keine Freigabe für Phase 8.5.** RC.1 bleibt der unveränderte
-Abnahmekandidat. Die lokale Integration ist belegt. Die Spielabnahme,
-die produktive Langzeitabnahme und die rechtliche Freigabe stehen aus.
-[Abnahmebericht](ACCEPTANCE-REPORT.md)
-
-| Prüfung | Status | Nachweis oder offener Schritt |
+| Prüfung | Status | Befund |
 | --- | --- | --- |
-| Identität und Inhalt der RC.1-Pakete | PASS | Beide ZIP-Prüfsummen, alle Dateihashes, Manifeste und Komponentenbasis verifiziert. |
-| Lokaler Chatfluss mit zwei Konten | PASS | Synthetisches EventSub bis zum HUD-WebSocket mit SQLite- und ACK-Nachweis. Öffentliche und private Kanäle, Auswahl und Replay geprüft. |
-| Client-Filter der paketierten DLL | PASS | Bot-, Befehls- und Wortfilter mit Testnachrichten außerhalb des Spiels geprüft. |
-| Registrierungs- und Updatepfad der paketierten DLLs außerhalb des Spiels | PASS | RC.1 registriert aus leerem Profil genau ein Gerät. Beim Wechsel von Beta.3 behält RC.1 die Identität und alle vier Dateien bytegleich und erhält ein Ticket ohne Neuregistrierung. |
-| Neuinstallation und Wechsel Beta.3 → Beta.4 im gestarteten Spiel | OPEN | Reversibler Betreiberablauf vorbereitet. Mod-Laden, sichtbares HUD, Menü und tatsächlicher Vorher-Nachher-Vergleich im Spiel fehlen. |
-| Live-Twitch bis zum RC.1-Spielclient | OPEN | Ausdrücklich autorisierte Testkonten und dokumentierter Empfang im gestarteten Spiel erforderlich. |
+| Identität und Inhalt der RC.1-Pakete | PASS | ZIP-Prüfsummen, Dateihashes, Manifeste und Komponentenbasis sind im historischen Abnahmebericht belegt. |
+| Lokaler RC.1-Chatfluss mit zwei Konten | PASS | Synthetisches EventSub bis zum HUD-WebSocket samt SQLite- und ACK-Nachweis. Öffentliche und private Kanäle, Auswahl und Replay geprüft. |
+| RC.1-Clientfilter, Registrierung und Beta.3-Update außerhalb des Spiels | PASS | Vorliegender lokaler Nachweis mit den paketierten DLLs. Registrierung aus leerem Profil, ursprüngliche Geräteidentität und vier Dateien beim Update belegt. |
+| Manuelle Spielabnahme | PASS (Betreiber) | 22/22 für den historischen RC.1-Teststand. |
+| Produktive Live-Twitch-Abnahme | PASS (Betreiber) | 11/11, 17 Token-Erneuerungen über drei Konten und 90 erfolgreiche Validierungen. |
+| Manueller Neustart und EventSub | PASS (Betreiber) | 6/6 manuelle Neustartprüfung, 3/3 EventSub-Verbindungen, Monitoring wieder aktiviert. |
+| Automatischer Chatnachweis zum Neustart | OPEN | Automatisch 0 empfangene Nachrichten und 0 Gateway-Bestätigungen entgegen manuellem PASS. Der Widerspruch bleibt offen. |
 | Gezielter ACK-Lauf mit RC.1 | PASS | 2.000 von 2.000 persistiert, keine offenen Zustellungen oder Replay bestätigter Nachrichten. |
-| Ursache des intermittierenden historischen ACK-Abbruchs | OPEN | In einem gezielten Lauf nicht reproduziert. Historische Fristüberschreitung belegt. Es liegt kein Nachweis eines historischen Nachrichtenverlusts vor. |
-| Produktiver Beta.2.2-Langzeitbetrieb | OPEN | Bereinigte Langzeitevidenz und gegebenenfalls ein ausdrücklich freigegebener Neustart nach frischer Token-Rotation ausstehend. |
-| Wirkung der drei MSB3277-Warnungen im Spiel | OPEN | Referenzkonflikte benannt. Laufzeitauflösung in RC.1 bei der Spielabnahme prüfen. |
-| Betreiberangaben, wirksame Löschfristen und Rechtstexte | OPEN | Entwürfe und lesende Prüfschritte liegen vor. Bestätigung und ausdrückliche Freigabe ausstehend. |
-| Bezugs- und Supportwege | OPEN | Website sowie konkreten Discord-Kanal durch den Betreiber freigeben. |
+| Historischer intermittierender ACK-Timeout | ACCEPTED LIMITATION | Vom Betreiber als Beta-Einschränkung akzeptiert. Ursache bleibt offen. Weiter überwachen. |
+| MSB3277-Referenzwarnungen | OPEN | Die drei Konflikte sind dokumentiert. Die gemeldete Spielabnahme war erfolgreich. Eine warnungsspezifische Laufzeitursache oder allgemeine Kompatibilität ist damit nicht belegt. |
+| Bezugs- und Supportwege | PASS (Betreiberentscheidung) | Eigene Website, autorisierte Discord-Dateianhänge, Support-Pfade und Kontakte bestätigt. Die öffentliche Veröffentlichung ist eine separate Entscheidung. |
+| RC.2-Gateway und Windows-Wartung, isolierter Entwicklungsstand | PASS | Lokale Tests für Gerätebereinigung, Datenschutzverwaltung und Windows-Wartung bestanden. Die Paketprüfung wird separat anhand der RC.2-Prüfsummen geführt. |
+| Nutzungsbedingungen, Datenschutz und Twitch-Bedingungen | OPEN | Entwürfe aktualisiert. Impressum4u-Umfang, konkrete Rechtsgrundlagen, Empfängerrollen, Drittlandbedingungen, Aufsicht und rechtliche Freigabe ausstehend. |
 
-Für den Kandidaten ist kein **FAIL** nachgewiesen. Der Produkteigentümer hat
-noch keine Einschränkung als **ACCEPTED LIMITATION** freigegeben.
+[Spielabnahme](GAME-ACCEPTANCE.md) · [RC.1-Integration](LOCAL-INTEGRATION-ACCEPTANCE.md) · [ACK-Messwerte](ACK-LOAD-ACCEPTANCE.md) · [Referenzwarnungen](CLIENT-REFERENCE-WARNINGS.md) · [Rechtliche Freigabepunkte](LEGAL-RELEASE-GAPS.md)
 
-## Versionen und Revisionsbasis
+## Aufbewahrungsregeln und Maßnahmen
 
-Phase 8.3 basiert auf `cf180bce2e0938a595962d3ca409e4820a86de4c`
-auf `feature/community-edition`. Das Release-Manifest enthält die
-Zielrevision des Kandidaten.
-
-| Komponente | Version | Änderung gegenüber der ausgelieferten Basis |
+| Regel | Stand | Nächster Nachweis |
 | --- | --- | --- |
-| Gesamtrelease | `0.1.0-beta.4` | Kandidat `0.1.0-beta.4-rc.1` |
-| Client | `0.1.0-beta.4` | Gegenüber Beta.3 begrenzte Diagnosewarteschlange. Menü und Anmeldung melden Beta.4. Die Dateiversion und ModInfo stehen auf `0.1.0.4`, die Assembly-Identität auf `0.1.0.0`. |
-| Gateway | `0.1.0-beta.4` | Gegenüber Beta.2 Änderungen an Gerätezugriff, Filtern, HUD-ACK und Betriebszählern, ergänzt um die Produktseite. |
-| Bridge | `0.1.0-beta.2.2` | Unverändert seit der produktiven Bridge-Revision `b0ab72efe2198657c15da7997b492d3f49236da5`. |
-| Shared Contracts | `0.1.0-beta.2` | Unverändert seit Beta.2. |
-| Protokoll | `1` | Nachrichtenschema und Protokollkennung bleiben erhalten. |
+| Chat und Zustellungen, 24 Stunden | **Produktiv nachgewiesen** (Betreiber) | Rechtliche Einordnung von Cache, HUD-Weitergabe und physischen Bereinigungsgrenzen abschließen. |
+| Deduplizierung, 7 Tage | **Produktiv nachgewiesen** (Betreiber) | Zweck und Twitch-Vertragsgrenzen für die gespeicherten Kennungen bestätigen. |
+| Anwendungsbereinigung, 60 Minuten | **Produktiv nachgewiesen** (Betreiber) | 23 Durchläufe, 22 Intervalle und 60 Minuten im Mittel. |
+| Gateway-/Bridge-Betriebslogs, 14 Tage | **Implementiert und lokal geprüft** | Wartung abgeschlossener Logs lokal geprüft. Betriebsfreigabe, Rotation und tägliche Aufgabe sind produktiv organisatorisch umzusetzen. |
+| Caddy-Zugriffslogs, 7 Tage sofern aktiv | **Offen** | Nur StreamConnect-Logscope lesend verifizieren und wirksame site-spezifische Umsetzung belegen. |
+| Betriebssicherungen, 14 Tage | **Implementiert und lokal geprüft** für freigegebene verwaltete Sicherungen | Produktives Gesamtinventar, Rotation, neuere verwendbare Sicherung und datenschutzgerechte Restore-Kontrolle sind organisatorisch umzusetzen. Die gemeldete 12-Dateien-Hashprüfung gilt für die betreffende Offline-Sicherung. |
+| Geräte, 365 Tage tatsächliche Inaktivität | **Implementiert und lokal geprüft** | Gateway-Tests belegen Altersgrenze, aktive Geräte und konsistente Bereinigung abhängiger Zeilen. Produktive Einführung steht aus. |
+| Kanalregistrierung, bis Löschung oder Zweckende | **Implementiert und lokal geprüft** | Gateway-Löschpfad, Schutz vor Wiederregistrierung und ausstehende Bridge-Bestätigung getestet. Altfälle und Zweckwegfall organisatorisch bearbeiten. |
+| OAuth-Tokens, bis Autorisierungsende | **Implementiert und lokal geprüft** für den Widerrufspfad | Reguläre Rotation produktiv beobachtet. Die produktive Durchführung verifizierter Löschfälle und Klärung unbestätigter Remote-Widerrufe stehen aus. |
+| Support, 90 Tage nach Fallabschluss | **Organisatorisch umzusetzen** | Umsetzung für IONOS, Discord, Fallkopien und begründete Einzelfallausnahmen nachweisen. |
 
-## Pakete reproduzieren
+[Löschkonzept und Restore](DELETION-AND-RESTORE.md) · [Windows-Wartung](RETENTION-OPERATIONS.md) · [Betroffenenanfragen und Support](DATA-SUBJECT-REQUESTS.md)
 
-In PowerShell ab 7.3 aus dem Community-Worktree arbeiten. Die Verzeichnisse unter
-`.release` sind lokal. Für den Client sind .NET SDK und die Managed-Referenzen
-von 7 Days to Die 3.4.0 (b10) erforderlich. Beide Builds eines Prüfpaares mit
-demselben SDK, denselben Referenzen und demselben Git-Checkout ausführen.
-Das Betreiberpaket verwendet Node 24, npm und die Abhängigkeiten aus dem
-Lockfile. Zur geprüften Zielrevision wechseln und einen sauberen Worktree
-verwenden.
+## Kandidaten und Versionen
 
-```powershell
-$managed = Read-Host 'Pfad zum 7DaysToDie_Data\Managed-Verzeichnis'
-./scripts/package-community-client.ps1 -GameManagedDirectory $managed `
-  -OutputDirectory .release/0.1.0-beta.4-rc.1/public
-npm.cmd ci --ignore-scripts --no-audit --no-fund
-./scripts/package-community-backend.ps1 `
-  -OutputDirectory .release/0.1.0-beta.4-rc.1/operator
-```
+| Komponente | Archivierter RC.1 | Separater RC.2 |
+| --- | --- | --- |
+| Zielrelease | 0.1.0-beta.4 | 0.1.0-beta.4 |
+| Windows-Client | 0.1.0-beta.4 | 0.1.0-beta.4, identische DLL |
+| Gateway | 0.1.0-beta.4 | 0.1.0-beta.4-rc.2 |
+| Twitch Bridge | 0.1.0-beta.2.2 | 0.1.0-beta.2.2 |
+| Shared Contracts | 0.1.0-beta.2 | 0.1.0-beta.2 |
+| Protokoll | 1 | 1 |
 
-Das öffentliche Client-Verzeichnis enthält das ZIP und
-`release-metadata.json`. Die Produktseite bindet beide über feste Routen unter
-`/assets/releases/` ein. Für die lokale Vorschau
-`GATEWAY_LOCAL_RELEASE_DIR` auf dieses Verzeichnis setzen und das Owner-Portal
-mit HTTP-Loopback-Origin und Nicht-Produktionsmodus starten. Für den reinen
-Downloadtest genügen synthetische OAuth-Konfigurationswerte und eine eigene
-temporäre Gateway-Datenbank. Die Produktseite ist unter `/assets/product`
-erreichbar, für Gäste auch unter `/`. Für ein angemeldetes Konto führt `/`
-weiter zu `/dashboard`.
+Phase 8.4.5 begann auf dem sauberen Branch feature/community-edition am
+Commit 503527bfc27a6667bfb65da0d4ffa948f548a1e5. Die fünf in der RC.1-
+Prüfsummenliste erfassten Dateien wurden erneut erfolgreich geprüft.
 
-Die ZIP-Dateien und Manifestpfade stehen in `release-manifest.json`. Von der
-Kandidatenwurzel aus stimmen die relativen Pfade in `SHA256SUMS.txt` mit
-den beiden Paketverzeichnissen überein. Das betreiberinterne
-[Deployment und Rollback](DEPLOYMENT-AND-ROLLBACK.md) beschreibt den
-Gateway-Dateiaustausch und den Erhalt des aktuellen Twitch-Tokenbestands.
+Die Paketidentität wird über die getrennten SHA-256-Listen und Manifeste
+der jeweiligen Kandidaten bestimmt. Der in
+`.release/0.1.0-beta.4-rc.1` archivierte Stand enthält weiterhin die zur
+damaligen Prüfung verwendeten Dokumente. Phase 8.4.5 aktualisiert die
+Entwürfe und Betreiberunterlagen des Arbeitsstands für RC.2. Die
+historische Spielabnahme bleibt Evidenz für die bytegleiche Client-DLL
+und ihren damaligen Backend-Teststand.
 
 ## Voraussetzungen für Phase 8.5
 
-- Die [Spielabnahme](GAME-ACCEPTANCE.md) für Neuinstallation und Update mit
-  den verifizierten Paketen protokollieren. Windows-Credentials und
-  persönliche Einstellungen vergleichen. Den Live-Twitch- und HUD-Pfad
-  mit ausdrücklich freigegebenen Testkonten belegen.
-- [Produktive Langzeitdiagnose](PRODUCTION-DIAGNOSTICS.md) seit dem
-  28.11.2026 durchführen. Den Nachweis für Chat und ACK je erwartetes Konto
-  erbringen und den Neustart nach Token-Rotation gesondert im freigegebenen
-  Wartungsfenster behandeln.
-- Die [historischen ACK-Abbrüche](ACK-LOAD-ACCEPTANCE.md) und die
-  [Warnungen](CLIENT-REFERENCE-WARNINGS.md) anhand der vorhandenen und
-  ergänzten Evidenz bewerten. Bleibt ein Risiko offen, ist eine dokumentierte
-  Entscheidung des Produkteigentümers erforderlich.
-- [Fehlende Betreiberangaben](LEGAL-RELEASE-GAPS.md), Aufbewahrungspraxis,
-  Weitergaberechte und Supportwege bestätigen. Die vollständigen Entwürfe
-  zu [Nutzungsbedingungen](../../../EULA.md) und
-  [Datenschutz](PRIVACY-DRAFT.md) ausdrücklich freigeben.
-- Phase 8.5 ausdrücklich freigeben. Wenn Programmdateien korrigiert werden
-  müssen, RC.2 getrennt paketieren und die betroffenen Funktionen anhand
-  der neuen Prüfsummen erneut abnehmen.
+- Die neuen Gateway-Funktionen mit den tatsächlich paketierten RC.2-
+  Dateien in isolierter Umgebung belegen. RC.1-Prüfsummen und
+  bytegleiche Client-DLL in den getrennten Manifesten erhalten.
+- Den Widerspruch im automatischen und manuellen Chatnachweis nach
+  Neustart anhand zeitlich zuordenbarer Evidenz klären. Die akzeptierte
+  ACK-Einschränkung weiter überwachen.
+- Die Löschabläufe im kontrollierten Wartungsfenster einführen und
+  produktiv verifizieren. Dazu gehören Logrotation, Sicherungsablauf,
+  Restore-Sperrliste und fallbezogene Support-Löschung. Zunächst
+  den StreamConnect-Scope von Caddy und bisherige Sicherungen erfassen.
+- Twitch- und DSGVO-Prüfpositionen abschließen, Impressum4u-Umfang
+  sowie verbleibende Betreiber- und Empfängerangaben bestätigen und
+  die Rechtsdokumente freigeben.
+- Die Entscheidung über produktive Einführung und öffentliche Freigabe
+  ausdrücklich treffen.

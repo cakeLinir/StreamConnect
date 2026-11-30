@@ -98,3 +98,16 @@ if ($verified -ceq 'JA') { $arguments.ConfirmedAtGatewayStart = $true }
 Der Block validiert die drei Einstellungen, verwendet für fehlende Variablen die kompilierten Standardwerte und zeigt nur ihre Werte, Herkunft und bereinigte Bereinigungsgrenzen. Die Angabe `operator-confirmed-startup-inputs` dokumentiert die Bestätigung durch das Betriebsteam. Sie ist keine eigenständige Abfrage des aktiven Prozess-Umgebungsblocks.
 
 Die Cutoff-Differenz aus `[Retention] Cleanup completed:` dient als Plausibilitätsprüfung. Bei verfügbarem UTC-Logprefix die einzelnen Cutoffs zusätzlich mit der Logzeit des aktuellen Prozesses vergleichen. Abschließend prüfen, ob nach der Startbereinigung weitere Durchläufe ungefähr im konfigurierten Intervall protokolliert sind. SQLite-Laufzeit und Scheduling können die beobachteten Abstände beeinflussen. Fehlende Logevidenz und abweichende Werte im Bericht offen ausweisen. Der Block öffnet die Datenbank nicht. [Weitere Aufbewahrungsfristen und Betreiberangaben](LEGAL-RELEASE-GAPS.md)
+
+## Betreiberbefunde nach Phase 8.4
+
+Der Betreiber meldet die manuelle Spielabnahme, die produktive Live-Twitch-
+Abnahme und den manuellen Neustart als bestanden. Der abschließende
+automatische Chatnachweis meldete 0 Nachrichten und 0 Gateway-Bestätigungen.
+Für die Bewertung gilt der offene Widerspruch im ergänzten Betreiberbefund.
+Die hier dokumentierten lesenden Prüfungen bleiben für seinen Abgleich
+verwendbar. [Spätere Betreiberbefunde](OPERATOR-ACCEPTANCE-8.4.5.md)
+
+Für Aufbewahrung der Betriebslogs, Sicherungsrotation und die vorgesehene
+Wartungsaufgabe gelten die zusätzlichen Betreiberunterlagen.
+[Windows-Wartung](RETENTION-OPERATIONS.md) · [Löschkonzept und Restore](DELETION-AND-RESTORE.md)

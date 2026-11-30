@@ -1,5 +1,9 @@
 import { DatabaseSync } from "node:sqlite";
 import { resolve } from "node:path";
+import {
+    DEVICE_INACTIVITY_MS,
+    type DeviceStore
+} from "../auth/device-store.js";
 
 const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
@@ -15,8 +19,13 @@ export interface RetentionResult {
     deletedDeliveries: number;
     deletedMessages: number;
     deletedDeduplicationIds: number;
+    deletedDevices: number;
+    deletedDeviceAuthorizations: number;
+    deletedDeviceFilters: number;
+    deletedPrivacyCutoffs: number;
     chatCutoff: string;
     dedupCutoff: string;
+    deviceInactivityCutoff: string;
 }
 
 export const DEFAULT_RETENTION_POLICY:
@@ -128,6 +137,10 @@ export function readRetentionPolicy(
 export class RetentionService {
     private readonly db: DatabaseSync;
     private readonly policy: Readonly<RetentionPolicy>;
+    private readonly hasDevices: boolean;
+    private readonly hasDeviceAuthorizations: boolean;
+    private readonly hasDeviceFilters: boolean;
+    private readonly hasPrivacySubjects: boolean;
 
     private timer:
         ReturnType<typeof setInterval> | null = null;
@@ -137,7 +150,8 @@ export class RetentionService {
     constructor(
         databasePath: string,
         policy: RetentionPolicy =
-            DEFAULT_RETENTION_POLICY
+            DEFAULT_RETENTION_POLICY,
+        private readonly devices?: Pick<DeviceStore, "flushActivity">
     ) {
         this.policy = Object.freeze(
             validateRetentionPolicy(policy)
@@ -176,6 +190,12 @@ export class RetentionService {
                     );
                 }
             }
+            this.hasDevices = Boolean(exists.get("hud_devices"));
+            this.hasDeviceAuthorizations = Boolean(
+                exists.get("hud_channel_authorizations")
+            );
+            this.hasDeviceFilters = Boolean(exists.get("hud_excluded_users"));
+            this.hasPrivacySubjects = Boolean(exists.get("privacy_subjects"));
         } catch (error) {
             this.db.close();
             throw error;
@@ -203,6 +223,10 @@ export class RetentionService {
             this.policy.dedupRetentionDays * DAY_MS
         ).toISOString();
 
+        const deviceCutoff = nowMs - DEVICE_INACTIVITY_MS;
+        const deviceInactivityCutoff = new Date(deviceCutoff).toISOString();
+
+        this.devices?.flushActivity();
         this.db.exec("BEGIN IMMEDIATE");
 
         try {
@@ -231,15 +255,57 @@ export class RetentionService {
                     )
             `).run(dedupCutoff);
 
+            let deletedDeviceDeliveries = 0;
+            let deletedDeviceAuthorizations = 0;
+            let deletedDeviceFilters = 0;
+            let deletedDevices = 0;
+            if (this.hasDevices) {
+                // Recipient identifiers can also be legacy non-device identities.
+                // Match dependents through the actual device table.
+                const inactiveDevices =
+                    "SELECT device_id FROM hud_devices WHERE last_seen_at <= ?";
+                deletedDeviceDeliveries = Number(this.db.prepare(`
+                    DELETE FROM hud_message_deliveries
+                    WHERE recipient_id IN (${inactiveDevices})
+                `).run(deviceCutoff).changes);
+                if (this.hasDeviceAuthorizations) {
+                    deletedDeviceAuthorizations = Number(this.db.prepare(`
+                        DELETE FROM hud_channel_authorizations
+                        WHERE recipient_id IN (${inactiveDevices})
+                    `).run(deviceCutoff).changes);
+                }
+                if (this.hasDeviceFilters) {
+                    deletedDeviceFilters = Number(this.db.prepare(`
+                        DELETE FROM hud_excluded_users
+                        WHERE recipient_id IN (${inactiveDevices})
+                    `).run(deviceCutoff).changes);
+                }
+                deletedDevices = Number(this.db.prepare(`
+                    DELETE FROM hud_devices WHERE last_seen_at <= ?
+                `).run(deviceCutoff).changes);
+            }
+
+            const deletedPrivacyCutoffs = this.hasPrivacySubjects
+                ? Number(this.db.prepare(`
+                    DELETE FROM privacy_subjects
+                    WHERE expires_at <= ?
+                `).run(now.toISOString()).changes)
+                : 0;
+
             this.db.exec("COMMIT");
 
             return {
-                deletedDeliveries: Number(deliveries.changes),
+                deletedDeliveries: Number(deliveries.changes) + deletedDeviceDeliveries,
                 deletedMessages: Number(messages.changes),
                 deletedDeduplicationIds:
                     Number(deduplication.changes),
+                deletedDevices,
+                deletedDeviceAuthorizations,
+                deletedDeviceFilters,
+                deletedPrivacyCutoffs,
                 chatCutoff,
-                dedupCutoff
+                dedupCutoff,
+                deviceInactivityCutoff
             };
         } catch (error) {
             this.db.exec("ROLLBACK");

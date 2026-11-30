@@ -9,6 +9,10 @@ export interface LocalAdminOptions {
     authorizations: ChannelAuthorizationStore;
     secret: string;
     port: number;
+    applyPrivacyAction?: (
+        action: "erase-author" | "opt-out-author" | "remove-channel",
+        twitchUserId: string
+    ) => Promise<{ deletedMessages: number; remote?: string }>;
 }
 
 function reply(res: ServerResponse, status: number, body: object): void {
@@ -44,7 +48,7 @@ export async function startLocalAdminServer(options: LocalAdminOptions) {
             reply(res, 401, { error: "Unauthorized" });
             return;
         }
-        if (req.method !== "POST" || !["/admin/grant", "/admin/revoke", "/admin/ticket"].includes(req.url ?? "")) {
+        if (req.method !== "POST" || !["/admin/grant", "/admin/revoke", "/admin/ticket", "/admin/privacy"].includes(req.url ?? "")) {
             reply(res, 404, { error: "Not found" });
             return;
         }
@@ -66,6 +70,23 @@ export async function startLocalAdminServer(options: LocalAdminOptions) {
                 return;
             }
             const body = data as Record<string, unknown>;
+            if (req.url === "/admin/privacy") {
+                const action = body.action;
+                const twitchUserId = body.twitchUserId;
+                if (!options.applyPrivacyAction) {
+                    reply(res, 404, { error: "Not found" });
+                    return;
+                }
+                if (Object.keys(body).length !== 2 ||
+                    (action !== "erase-author" && action !== "opt-out-author" && action !== "remove-channel") ||
+                    typeof twitchUserId !== "string" || !/^[1-9][0-9]{0,31}$/.test(twitchUserId)) {
+                    reply(res, 400, { error: "Invalid privacy action or Twitch user ID" });
+                    return;
+                }
+                const result = await options.applyPrivacyAction(action, twitchUserId);
+                reply(res, result.remote && result.remote !== "bridge-confirmed" ? 202 : 200, result);
+                return;
+            }
             if (!isId(body.recipientId)) {
                 reply(res, 400, { error: "Invalid recipientId" });
                 return;
@@ -94,7 +115,7 @@ export async function startLocalAdminServer(options: LocalAdminOptions) {
             if (error instanceof SyntaxError) {
                 reply(res, 400, { error: "Invalid JSON" });
             } else {
-                console.error("[Gateway] Local admin request failed:", error);
+                console.error("[Gateway] Local admin request failed.");
                 reply(res, 500, { error: "Internal error" });
             }
         }

@@ -27,7 +27,10 @@ interface ChannelRow {
 export class ChannelRegistryStore {
     private readonly db: DatabaseSync;
 
-    constructor(databasePath: string) {
+    constructor(
+        databasePath: string,
+        private readonly canRegister: (channelId: string) => boolean = () => true
+    ) {
         const absolutePath = resolve(databasePath);
 
         mkdirSync(dirname(absolutePath), {
@@ -88,6 +91,9 @@ export class ChannelRegistryStore {
 
         if (channelId !== ownerTwitchId) {
             throw new Error("Channel owner must match Twitch identity.");
+        }
+        if (!this.canRegister(channelId)) {
+            throw new Error("Channel registration is unavailable.");
         }
 
         const existing = this.get(channelId);

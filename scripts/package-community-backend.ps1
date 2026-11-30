@@ -7,7 +7,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $release = '0.1.0-beta.4'
-$candidate = "$release-rc.1"
+$candidate = "$release-rc.2"
 $baseCommit = 'b0ab72efe2198657c15da7997b492d3f49236da5'
 $gatewayBaseCommit = 'a317bef403cb8d800a3743917190c09a98de9484'
 $metadataPaths = @('package.json', 'package-lock.json', 'apps/gateway/package.json')
@@ -40,20 +40,22 @@ try {
 
     & git diff --quiet $gatewayBaseCommit $baseCommit -- apps/gateway packages/shared
     if ($LASTEXITCODE -ne 0) { throw 'Beta.2 Gateway or Shared content differs at the composite baseline.' }
-    & git diff --quiet $baseCommit $sourceCommit -- apps/bridge packages/shared deploy tsconfig.base.json
+    & git diff --quiet $baseCommit $sourceCommit -- apps/bridge packages/shared deploy tsconfig.base.json ':(exclude)deploy/maintenance'
     if ($LASTEXITCODE -ne 0) { throw 'Bridge, Shared, deployment or build configuration changed. Review the overlay.' }
 
     foreach ($path in $metadataPaths) {
         $baseline = Read-BaselineJson $path
         $current = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json -AsHashtable
-        if ($current.version -cne $release) { throw "Unexpected release version in $path." }
+        $expectedVersion = if ($path -ceq 'apps/gateway/package.json') { $candidate } else { $release }
+        if ($current.version -cne $expectedVersion) { throw "Unexpected release version in $path." }
         $current.version = $baseline.version
         if ($path -ceq 'package.json') {
             $current.description = $baseline.description
         }
         if ($path -ceq 'package-lock.json') {
             foreach ($workspace in @('', 'apps/gateway')) {
-                if ($current.packages[$workspace].version -cne $release) {
+                $expectedLocked = if ($workspace -ceq 'apps/gateway') { $candidate } else { $release }
+                if ($current.packages[$workspace].version -cne $expectedLocked) {
                     throw "Unexpected locked version in workspace '$workspace'."
                 }
                 $current.packages[$workspace].version = $baseline.packages[$workspace].version
@@ -114,7 +116,7 @@ try {
             sourceCommit = $sourceCommit
             gatewayBaseCommit = $gatewayBaseCommit
             components = [ordered]@{
-                gateway = $release
+                gateway = $candidate
                 bridge = '0.1.0-beta.2.2'
                 shared = '0.1.0-beta.2'
                 protocol = 1

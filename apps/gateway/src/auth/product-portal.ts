@@ -95,13 +95,13 @@ export function renderProductPage(
             </section>
             <section class="panel" id="support">
                 <h2>Support und Bezugsquelle</h2>
-                <p>Für den Download ist die StreamConnect-Website vorgesehen. Für Ankündigungen und Support ist der Discord-Kanal von Hundekuchenlive vorgesehen. Beide Bezugswege und der Discord-Link warten auf die Betreiberfreigabe.</p>
+                <p>Autorisierte Bezugsquellen sind die StreamConnect-Website und freigegebene Dateianhänge im offiziellen <a href="https://discord.hundekuchenlive.de">Discord</a>. Support ist per <a href="mailto:business@hundekuchenlive.de">E-Mail</a> und im offiziellen Discord erreichbar.</p>
                 <p>Halte bei einer Anfrage Client- und Spielversion sowie eine kurze Fehlerbeschreibung bereit. Geräte-Credentials und Twitch-Tokens gehören nicht in eine Support-Anfrage.</p>
             </section>
             <section class="panel" id="rechtliches">
                 <h2>Rechtliche Informationen</h2>
                 <p>HKC StreamConnect ist dauerhaft kostenlos und proprietär. Downloads sind über autorisierte Bezugsquellen vorgesehen.</p>
-                <p>Die Entwürfe für Nutzungsbedingungen und Datenschutz sowie Drittanbieterhinweise liegen dem ZIP bei. Betreiberangaben und rechtliche Freigabe stehen aus.</p>
+                <p>Betreiber ist Hundekuchenlive (Justin Barth). Für Datenschutzanfragen steht <a href="mailto:privacy@hundekuchenlive.de">privacy@hundekuchenlive.de</a> zur Verfügung. Die Entwürfe für Nutzungsbedingungen und Datenschutz liegen dem ZIP bei. Ihre rechtliche Freigabe steht aus.</p>
             </section>
         </div>
     </main>

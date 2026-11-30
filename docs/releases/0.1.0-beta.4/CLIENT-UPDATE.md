@@ -1,6 +1,6 @@
 # HKC StreamConnect von Beta.3 auf Beta.4 aktualisieren
 
-Diese Anleitung gilt für den Wechsel vom Client **0.1.0-beta.3** auf **0.1.0-beta.4**. Das Kandidaten-ZIP ist **0.1.0-beta.4-rc.1** gekennzeichnet. Die öffentliche Freigabe steht aus.
+Diese Anleitung gilt für den Wechsel vom Client **0.1.0-beta.3** auf **0.1.0-beta.4**. Das Kandidaten-ZIP ist **0.1.0-beta.4-rc.2** gekennzeichnet. Die öffentliche Freigabe steht aus. Wer den paketierten Beta.4-Client aus RC.1 verwendet, kann dessen identische DLL für RC.2 weiterverwenden.
 
 ## Sicherung und Update
 

@@ -15,7 +15,7 @@ const PUBLIC_ORIGIN = "https://streamconnect.hundekuchenlive.de";
 const REDIRECT_URI = `${PUBLIC_ORIGIN}/auth/twitch/callback`;
 const OWNER_ID = "123456789";
 const OTHER_ID = "987654321";
-const ZIP = "HKC-StreamConnect-Client-0.1.0-beta.4-rc.1.zip";
+const ZIP = "HKC-StreamConnect-Client-0.1.0-beta.4-rc.2.zip";
 const DOWNLOAD_PATH = `/assets/releases/${ZIP}`;
 const METADATA_PATH = "/assets/releases/release-metadata.json";
 
@@ -255,7 +255,7 @@ test("Product page announces candidate while downloads are gated on public origi
     await withServer(async ({ request }) => {
         const page = await request("/");
         const html = await page.text();
-        assert.match(html, /0\.1\.0-beta\.4-rc\.1 · Release Candidate/);
+        assert.match(html, /0\.1\.0-beta\.4-rc\.2 · Release Candidate/);
         assert.match(html, /wartet auf die Betreiberfreigabe/);
         assert.ok(!html.includes(DOWNLOAD_PATH));
         assert.equal((await request(DOWNLOAD_PATH)).status, 404);
@@ -305,7 +305,7 @@ test("Local preview serves and verifies the actual client candidate archive", {
 
         for (const path of [
             "/assets/releases/",
-            "/assets/releases/HKC-StreamConnect-Backend-0.1.0-beta.4-rc.1.zip",
+            "/assets/releases/HKC-StreamConnect-Backend-0.1.0-beta.4-rc.2.zip",
             "/assets/releases/deployment-manifest.json",
             `${DOWNLOAD_PATH}?download=1`,
             `/assets/releases/%48${ZIP.slice(1)}`
