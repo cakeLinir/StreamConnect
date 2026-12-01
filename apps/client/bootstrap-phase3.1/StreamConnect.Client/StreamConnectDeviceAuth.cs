@@ -18,6 +18,33 @@ namespace HKC.StreamConnect.Client
         }
     }
 
+    internal sealed class StreamConnectPairingResult
+    {
+        internal readonly string Message;
+        internal readonly string Code;
+        internal readonly long ExpiresAt;
+
+        internal StreamConnectPairingResult(
+            string message,
+            string code = null,
+            long expiresAt = 0)
+        {
+            Message = message;
+            Code = code;
+            ExpiresAt = expiresAt;
+        }
+
+        internal bool HasCode
+        {
+            get
+            {
+                return !string.IsNullOrEmpty(Code) &&
+                    ExpiresAt >
+                        DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            }
+        }
+    }
+
     internal sealed class StreamConnectDeviceAuth
     {
         private readonly Uri _baseUri;
@@ -179,6 +206,197 @@ namespace HKC.StreamConnect.Client
                     log("Automatic HUD ticket received.");
 
                     return ticket;
+                }
+            }
+        }
+
+        internal static string GetPairingDashboardUrl(
+            string authBaseUrl,
+            string gatewayUrl)
+        {
+            Uri auth = ValidateEndpoints(
+                authBaseUrl,
+                gatewayUrl
+            );
+
+            if (auth.Scheme == "http")
+            {
+                // Explicit mapping for the isolated development lab.
+                if (!auth.IsLoopback || auth.Port != 43191)
+                    return null;
+
+                return
+                    "http://127.0.0.1:43190/dashboard#devices";
+            }
+
+            var dashboard = new UriBuilder(auth)
+            {
+                Path = "/dashboard",
+                Query = "",
+                Fragment = "devices"
+            };
+
+            return dashboard.Uri.AbsoluteUri;
+        }
+
+        internal async Task<StreamConnectPairingResult>
+            RequestPairingCodeAsync(
+                CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            // Pairing is deliberately read-only with respect to the
+            // existing credential store. Never register or replace
+            // a device as part of this operation.
+            var credential = _store.Load();
+
+            if (credential == null)
+            {
+                return new StreamConnectPairingResult(
+                    "Dieses Geraet wurde noch nicht registriert."
+                );
+            }
+
+            StreamConnectCredentialStore.Validate(credential);
+
+            long requestedAt =
+                DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+            using (var handler = new HttpClientHandler())
+            {
+                handler.AllowAutoRedirect = false;
+                handler.UseCookies = false;
+
+                if (_baseUri.IsLoopback)
+                    handler.UseProxy = false;
+
+                using (var http = new HttpClient(handler))
+                {
+                    http.Timeout = TimeSpan.FromSeconds(10);
+                    http.MaxResponseContentBufferSize = 16384;
+
+                    using (var content = new StringContent(
+                        JsonConvert.SerializeObject(new
+                        {
+                            deviceId = credential.DeviceId,
+                            credential = credential.Credential
+                        }),
+                        Encoding.UTF8,
+                        "application/json"
+                    ))
+                    using (var response = await http.PostAsync(
+                        new Uri(
+                            _baseUri,
+                            "/api/v1/devices/pairing"
+                        ),
+                        content,
+                        cancellationToken
+                    ).ConfigureAwait(false))
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+
+                        int status = (int)response.StatusCode;
+
+                        if (status != 201)
+                        {
+                            switch (status)
+                            {
+                                case 401:
+                                    return new StreamConnectPairingResult(
+                                        "Die Geraeteauthentifizierung wurde abgelehnt. Die bestehende Identitaet bleibt unveraendert."
+                                    );
+
+                                case 404:
+                                    return new StreamConnectPairingResult(
+                                        "Die Geraetekopplung ist auf diesem Server noch nicht freigegeben."
+                                    );
+
+                                case 409:
+                                    return new StreamConnectPairingResult(
+                                        "Eine Kopplung ist momentan nicht moeglich. Das Geraet ist moeglicherweise bereits gekoppelt."
+                                    );
+
+                                case 429:
+                                    return new StreamConnectPairingResult(
+                                        "Zu viele Anfragen. Versuche es in etwa einer Minute erneut."
+                                    );
+
+                                default:
+                                    return new StreamConnectPairingResult(
+                                        "Der Gateway hat die Kopplungsanfrage nicht bestaetigt."
+                                    );
+                            }
+                        }
+
+                        string json = await response.Content
+                            .ReadAsStringAsync()
+                            .ConfigureAwait(false);
+
+                        cancellationToken.ThrowIfCancellationRequested();
+
+                        JObject result = JObject.Parse(json);
+
+                        JToken codeToken = result["code"];
+                        JToken expiryToken = result["expiresAt"];
+
+                        if (
+                            codeToken == null ||
+                            codeToken.Type != JTokenType.String ||
+                            expiryToken == null ||
+                            expiryToken.Type != JTokenType.Integer
+                        )
+                        {
+                            return new StreamConnectPairingResult(
+                                "Ungueltige Kopplungsantwort."
+                            );
+                        }
+
+                        string code = codeToken.Value<string>();
+
+                        if (code == null || code.Length != 22)
+                        {
+                            return new StreamConnectPairingResult(
+                                "Ungueltiger Kopplungscode."
+                            );
+                        }
+
+                        foreach (char character in code)
+                        {
+                            if (!(
+                                (character >= 'A' && character <= 'Z') ||
+                                (character >= 'a' && character <= 'z') ||
+                                (character >= '0' && character <= '9') ||
+                                character == '-' ||
+                                character == '_'
+                            ))
+                            {
+                                return new StreamConnectPairingResult(
+                                    "Ungueltiges Kopplungscodeformat."
+                                );
+                            }
+                        }
+
+                        long expiresAt = Math.Min(
+                            expiryToken.Value<long>(),
+                            requestedAt + 300000L
+                        );
+
+                        if (
+                            expiresAt <=
+                                DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+                        )
+                        {
+                            return new StreamConnectPairingResult(
+                                "Der Kopplungscode ist bereits abgelaufen. Pruefe gegebenenfalls die Systemzeit."
+                            );
+                        }
+
+                        return new StreamConnectPairingResult(
+                            "Kopplungscode erstellt.",
+                            code,
+                            expiresAt
+                        );
+                    }
                 }
             }
         }

@@ -64,6 +64,91 @@ namespace HKC.StreamConnect.Client
             get { return _authorizationRejected; }
         }
 
+        internal bool CanRequestDevicePairing
+        {
+            get
+            {
+                return !_destroyed &&
+                    !_authorizationRejected &&
+                    _config != null &&
+                    !string.IsNullOrEmpty(
+                        _credentialDirectory
+                    );
+            }
+        }
+
+        internal string GetPairingDashboardUrl()
+        {
+            if (_config == null || _destroyed)
+                return null;
+
+            try
+            {
+                return StreamConnectDeviceAuth
+                    .GetPairingDashboardUrl(
+                        _config.DeviceAuthBaseUrl,
+                        _config.GatewayUrl
+                    );
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        internal Task<StreamConnectPairingResult>
+            RequestDevicePairingAsync(
+                CancellationToken cancellationToken)
+        {
+            if (!CanRequestDevicePairing)
+            {
+                return Task.FromResult(
+                    new StreamConnectPairingResult(
+                        "Die Geraeteauthentifizierung ist noch nicht verfuegbar."
+                    )
+                );
+            }
+
+            // Capture the endpoint configuration on the main thread.
+            string authBaseUrl = _config.DeviceAuthBaseUrl;
+            string gatewayUrl = _config.GatewayUrl;
+            string directory = _credentialDirectory;
+
+            return Task.Run(async () =>
+            {
+                try
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    var auth = new StreamConnectDeviceAuth(
+                        authBaseUrl,
+                        gatewayUrl,
+                        directory
+                    );
+
+                    return await auth.RequestPairingCodeAsync(
+                        cancellationToken
+                    ).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return new StreamConnectPairingResult(
+                        cancellationToken.IsCancellationRequested
+                            ? "Kopplungsanfrage abgebrochen."
+                            : "Zeitlimit der Kopplungsanfrage erreicht."
+                    );
+                }
+                catch (Exception)
+                {
+                    // Never log exception bodies, credentials,
+                    // response bodies or pairing codes.
+                    return new StreamConnectPairingResult(
+                        "Kopplungsanfrage fehlgeschlagen. Pruefe die Gateway-Verbindung."
+                    );
+                }
+            });
+        }
+
         public void RequestReconnect()
         {
             if (_destroyed || _authorizationRejected)

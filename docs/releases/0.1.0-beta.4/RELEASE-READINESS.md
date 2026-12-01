@@ -21,7 +21,8 @@ Prüfobjekt erhalten. RC.2 ist der separate lokale Kandidat für die Gateway-
 | MSB3277-Referenzwarnungen | OPEN | Die drei Konflikte sind dokumentiert. Die gemeldete Spielabnahme war erfolgreich. Eine warnungsspezifische Laufzeitursache oder allgemeine Kompatibilität ist damit nicht belegt. |
 | Bezugs- und Supportwege | PASS (Betreiberentscheidung) | Eigene Website, autorisierte Discord-Dateianhänge, Support-Pfade und Kontakte bestätigt. Die öffentliche Veröffentlichung ist eine separate Entscheidung. |
 | RC.2-Gateway und Windows-Wartung, isolierter Entwicklungsstand | PASS | Lokale Tests für Gerätebereinigung, Datenschutzverwaltung und Windows-Wartung bestanden. Die Paketprüfung wird separat anhand der RC.2-Prüfsummen geführt. |
-| Nutzungsbedingungen, Datenschutz und Twitch-Bedingungen | OPEN | Entwürfe aktualisiert. Impressum4u-Umfang, konkrete Rechtsgrundlagen, Empfängerrollen, Drittlandbedingungen, Aufsicht und rechtliche Freigabe ausstehend. |
+| Twitch-Vertragsanfrage | `AWAITING_TWITCH_RESPONSE` | Fall `10714963`, Developer Services Agreement Clarification – HKC StreamConnect. Automatische Eingangsbestätigung am 30.11.2026 um 06:05 Uhr MEZ empfangen. Inhaltliche Antwort, Genehmigung und rechtliche Freigabe stehen aus. Weiterleitung an Developer Relations oder Legal unbestätigt. [Anfrage und Umfang](LEGAL-RELEASE-GAPS.md#vertragsanfrage-bei-twitch-support) |
+| Nutzungsbedingungen und Datenschutz | OPEN | Entwürfe aktualisiert. Impressum4u-Umfang, konkrete Rechtsgrundlagen, Empfängerrollen, Drittlandbedingungen, Aufsicht und rechtliche Freigabe ausstehend. |
 
 [Spielabnahme](GAME-ACCEPTANCE.md) · [RC.1-Integration](LOCAL-INTEGRATION-ACCEPTANCE.md) · [ACK-Messwerte](ACK-LOAD-ACCEPTANCE.md) · [Referenzwarnungen](CLIENT-REFERENCE-WARNINGS.md) · [Rechtliche Freigabepunkte](LEGAL-RELEASE-GAPS.md)
 
@@ -80,8 +81,12 @@ RC.2-Ausgabeverzeichnis. Der historische RC.1-Paketquellstand bleibt
   produktiv verifizieren. Dazu gehören Logrotation, Sicherungsablauf,
   Restore-Sperrliste und fallbezogene Support-Löschung. Zunächst
   den StreamConnect-Scope von Caddy und bisherige Sicherungen erfassen.
-- Twitch- und DSGVO-Prüfpositionen abschließen, Impressum4u-Umfang
-  sowie verbleibende Betreiber- und Empfängerangaben bestätigen und
-  die Rechtsdokumente freigeben.
+- Die inhaltliche Twitch-Antwort zu Fall `10714963` auswerten.
+  Auflagen und gegebenenfalls zusätzliche Genehmigungen für HUD-Weitergabe,
+  temporäre Speicherung, Replay, Deduplizierung und Betriebssicherungen
+  klären.
+- DSGVO-Prüfpositionen abschließen, Impressum4u-Umfang sowie verbleibende
+  Betreiber- und Empfängerangaben bestätigen und die Rechtsdokumente
+  freigeben.
 - Die Entscheidung über produktive Einführung und öffentliche Freigabe
   ausdrücklich treffen.

@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
 using UnityEngine;
 
 namespace HKC.StreamConnect.Client
@@ -14,6 +16,23 @@ namespace HKC.StreamConnect.Client
             Hud,
             Filters
         }
+
+        private const int CreatorTabIndex = 4;
+
+        private Task<StreamConnectPairingResult>
+            _pairingTask;
+
+        private CancellationTokenSource
+            _pairingCancellation;
+
+        private StreamConnectPairingResult
+            _pairingResult;
+
+        private bool _discardPairingResult;
+        private bool _pairingCopied;
+
+        private string _pairingStatus =
+            "Noch kein Kopplungscode erstellt.";
 
         private bool _open;
         private bool _textControlFocused;
@@ -51,7 +70,8 @@ namespace HKC.StreamConnect.Client
             "Kanaele",
             "Darstellung",
             "Filter",
-            "Verbindung"
+            "Verbindung",
+            "Creator"
         };
 
         private static readonly string[] PreviewModeLabels =
@@ -69,6 +89,8 @@ namespace HKC.StreamConnect.Client
 
         private void Update()
         {
+            UpdatePairingRequest();
+
             if (Input.GetKeyDown(KeyCode.F8) &&
                 !_textControlFocused)
             {
@@ -83,6 +105,8 @@ namespace HKC.StreamConnect.Client
 
             if (wasOpen && !open)
             {
+                DiscardPairingView();
+
                 _textControlFocused = false;
                 ClearTextDrafts();
                 ClearNumericDrafts();
@@ -105,6 +129,38 @@ namespace HKC.StreamConnect.Client
         private void OnDisable()
         {
             SetOpen(false);
+            DiscardPairingView();
+        }
+
+        private void OnDestroy()
+        {
+            DiscardPairingView();
+
+            var task = _pairingTask;
+            var cancellation = _pairingCancellation;
+
+            _pairingTask = null;
+            _pairingCancellation = null;
+
+            if (task != null && cancellation != null)
+            {
+                // Dispose only after the request stops using its token.
+                // This continuation performs no Unity operations.
+                _ = task.ContinueWith(
+                    completed =>
+                    {
+                        if (completed.IsFaulted)
+                            _ = completed.Exception;
+
+                        cancellation.Dispose();
+                    },
+                    TaskScheduler.Default
+                );
+            }
+            else if (cancellation != null)
+            {
+                cancellation.Dispose();
+            }
         }
 
         private void OnGUI()
@@ -207,15 +263,29 @@ namespace HKC.StreamConnect.Client
             }
 
             float tabsY = 32f;
-            float tabWidth = contentWidth / TabNames.Length;
+
+            int tabColumns =
+                contentWidth < 500f
+                    ? 3
+                    : TabNames.Length;
+
+            int tabRows =
+                (TabNames.Length + tabColumns - 1) /
+                tabColumns;
+
+            float tabWidth =
+                contentWidth / tabColumns;
+
+            float tabsHeight =
+                34f + (tabRows - 1) * 31f;
 
             for (int i = 0; i < TabNames.Length; i++)
             {
                 bool selected = _tab == i;
                 bool next = GUI.Toggle(
                     new Rect(
-                        x + i * tabWidth,
-                        tabsY,
+                        x + (i % tabColumns) * tabWidth,
+                        tabsY + (i / tabColumns) * 31f,
                         tabWidth - 3f,
                         28f
                     ),
@@ -226,6 +296,9 @@ namespace HKC.StreamConnect.Client
 
                 if (!selected && next)
                 {
+                    if (_tab == CreatorTabIndex)
+                        DiscardPairingView();
+
                     _tab = i;
                     _pageScroll = Vector2.zero;
                     GUI.FocusControl(null);
@@ -237,9 +310,12 @@ namespace HKC.StreamConnect.Client
 
             Rect page = new Rect(
                 x,
-                tabsY + 34f,
+                tabsY + tabsHeight,
                 contentWidth,
-                height - 122f
+                Mathf.Max(
+                    1f,
+                    height - 122f - (tabsHeight - 34f)
+                )
             );
 
             bool previousEnabled = GUI.enabled;
@@ -254,6 +330,10 @@ namespace HKC.StreamConnect.Client
                 case 2:
                     DrawFilters(page);
                     break;
+                case CreatorTabIndex:
+                    DrawCreator(page);
+                    break;
+
                 default:
                     DrawConnection(page);
                     break;
@@ -931,6 +1011,379 @@ namespace HKC.StreamConnect.Client
             {
                 RequestReset(ResetTarget.Filters);
             }
+
+            GUI.EndScrollView();
+        }
+
+        private void DiscardPairingView()
+        {
+            _discardPairingResult = true;
+
+            _pairingResult = null;
+            _pairingCopied = false;
+
+            _pairingStatus =
+                "Noch kein Kopplungscode erstellt.";
+
+            if (_pairingCancellation != null)
+                _pairingCancellation.Cancel();
+        }
+
+        private void BeginPairingRequest()
+        {
+            if (
+                !_open ||
+                _tab != CreatorTabIndex ||
+                _pairingTask != null ||
+                _gateway == null ||
+                !_gateway.CanRequestDevicePairing
+            )
+            {
+                return;
+            }
+
+            _pairingResult = null;
+            _pairingCopied = false;
+            _discardPairingResult = false;
+
+            _pairingStatus =
+                "Kopplungscode wird angefordert ...";
+
+            _pairingCancellation =
+                new CancellationTokenSource();
+
+            _pairingTask = _gateway.RequestDevicePairingAsync(
+                _pairingCancellation.Token
+            );
+        }
+
+        private void UpdatePairingRequest()
+        {
+            if (
+                _pairingTask != null &&
+                _pairingTask.IsCompleted
+            )
+            {
+                StreamConnectPairingResult result = null;
+
+                try
+                {
+                    // Only read an already completed task.
+                    // This does not block the Unity main thread.
+                    result = _pairingTask
+                        .GetAwaiter()
+                        .GetResult();
+                }
+                catch
+                {
+                    result = new StreamConnectPairingResult(
+                        "Kopplungsanfrage fehlgeschlagen."
+                    );
+                }
+                finally
+                {
+                    _pairingTask = null;
+
+                    if (_pairingCancellation != null)
+                    {
+                        _pairingCancellation.Dispose();
+                        _pairingCancellation = null;
+                    }
+                }
+
+                if (
+                    !_discardPairingResult &&
+                    _open &&
+                    _tab == CreatorTabIndex &&
+                    _gateway != null
+                )
+                {
+                    _pairingStatus = result.Message;
+
+                    _pairingResult =
+                        result.HasCode
+                            ? result
+                            : null;
+                }
+            }
+
+            if (
+                _pairingResult != null &&
+                !_pairingResult.HasCode
+            )
+            {
+                _pairingResult = null;
+                _pairingCopied = false;
+
+                _pairingStatus =
+                    "Kopplungscode abgelaufen. Erstelle einen neuen Code.";
+            }
+        }
+
+        private void CopyPairingCode()
+        {
+            if (
+                !_open ||
+                _tab != CreatorTabIndex ||
+                _pairingResult == null ||
+                !_pairingResult.HasCode
+            )
+            {
+                return;
+            }
+
+            try
+            {
+                // Unity clipboard access stays on the main thread.
+                // No code is printed to the game or log.
+                GUIUtility.systemCopyBuffer =
+                    _pairingResult.Code;
+
+                _pairingCopied = true;
+
+                _pairingStatus =
+                    "Kopplungscode in die Zwischenablage kopiert.";
+            }
+            catch
+            {
+                _pairingCopied = false;
+
+                _pairingStatus =
+                    "Kopieren fehlgeschlagen.";
+            }
+        }
+
+        private string GetPairingStatusText()
+        {
+            if (
+                _pairingTask != null &&
+                _discardPairingResult
+            )
+            {
+                return
+                    "Die vorherige Anfrage wird beendet.";
+            }
+
+            if (
+                _pairingResult == null ||
+                !_pairingResult.HasCode
+            )
+            {
+                return _pairingStatus;
+            }
+
+            long remainingMs = Math.Max(
+                0L,
+                _pairingResult.ExpiresAt -
+                    DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+            );
+
+            int remainingSeconds = (int)Math.Ceiling(
+                remainingMs / 1000d
+            );
+
+            TimeSpan remaining = TimeSpan.FromSeconds(
+                remainingSeconds
+            );
+
+            string countdown = string.Format(
+                CultureInfo.InvariantCulture,
+                "{0:00}:{1:00}",
+                (int)remaining.TotalMinutes,
+                remaining.Seconds
+            );
+
+            return
+                (_pairingCopied
+                    ? "Code kopiert"
+                    : "Code verfuegbar") +
+                " | Noch " +
+                countdown +
+                " gueltig";
+        }
+
+        private void DrawCreator(Rect viewport)
+        {
+            float width = Mathf.Max(
+                80f,
+                viewport.width - 42f
+            );
+
+            var wrapped = new GUIStyle(
+                GUI.skin.label
+            );
+
+            wrapped.wordWrap = true;
+
+            const string introduction =
+                "Verbinde diese Spielinstallation freiwillig mit deinem Creator-Konto. Die Verwaltung erfolgt im Creator-Dashboard. Die unabhaengige HUD-Nutzung bleibt erhalten.";
+
+            const string warning =
+                "Streamer-Schutz: Der Kopplungscode wird nicht im Spiel angezeigt oder protokolliert. Zeige ihn auch im Browser nicht im Livestream. Die Zwischenablage und deren Verlauf koennen den Code enthalten.";
+
+            const string instructions =
+                "1. Kopplungscode erstellen. 2. Code kopieren. 3. Creator-Dashboard oeffnen. 4. Unter Meine Geraete den Code einfuegen und einen Namen vergeben.";
+
+            string status = GetPairingStatusText();
+
+            float introductionHeight = Mathf.Max(
+                48f,
+                wrapped.CalcHeight(
+                    new GUIContent(introduction),
+                    width
+                )
+            );
+
+            float statusHeight = Mathf.Max(
+                28f,
+                wrapped.CalcHeight(
+                    new GUIContent(status),
+                    width
+                )
+            );
+
+            float warningHeight = Mathf.Max(
+                48f,
+                wrapped.CalcHeight(
+                    new GUIContent(warning),
+                    width
+                )
+            );
+
+            float instructionsHeight = Mathf.Max(
+                48f,
+                wrapped.CalcHeight(
+                    new GUIContent(instructions),
+                    width
+                )
+            );
+
+            float contentHeight =
+                230f +
+                introductionHeight +
+                statusHeight +
+                warningHeight +
+                instructionsHeight;
+
+            BeginPageScroll(
+                viewport,
+                contentHeight
+            );
+
+            float y = 8f;
+
+            GUI.Label(
+                new Rect(8f, y, width, 28f),
+                "Creator-Konto verknuepfen"
+            );
+
+            y += 34f;
+
+            GUI.Label(
+                new Rect(
+                    8f,
+                    y,
+                    width,
+                    introductionHeight
+                ),
+                introduction,
+                wrapped
+            );
+
+            y += introductionHeight + 12f;
+
+            GUI.Label(
+                new Rect(
+                    8f,
+                    y,
+                    width,
+                    statusHeight
+                ),
+                status,
+                wrapped
+            );
+
+            y += statusHeight + 10f;
+
+            bool previousEnabled = GUI.enabled;
+
+            try
+            {
+                GUI.enabled =
+                    previousEnabled &&
+                    _pairingTask == null &&
+                    _gateway != null &&
+                    _gateway.CanRequestDevicePairing;
+
+                if (GUI.Button(
+                    new Rect(8f, y, width, 34f),
+                    "Kopplungscode erstellen"))
+                {
+                    BeginPairingRequest();
+                }
+
+                y += 42f;
+
+                GUI.enabled =
+                    previousEnabled &&
+                    _pairingResult != null &&
+                    _pairingResult.HasCode;
+
+                if (GUI.Button(
+                    new Rect(8f, y, width, 34f),
+                    "Kopplungscode kopieren"))
+                {
+                    CopyPairingCode();
+                }
+
+                y += 42f;
+
+                string dashboardUrl =
+                    _gateway == null
+                        ? null
+                        : _gateway.GetPairingDashboardUrl();
+
+                GUI.enabled =
+                    previousEnabled &&
+                    !string.IsNullOrEmpty(dashboardUrl);
+
+                if (GUI.Button(
+                    new Rect(8f, y, width, 34f),
+                    "Creator-Dashboard oeffnen"))
+                {
+                    Application.OpenURL(dashboardUrl);
+                }
+
+                y += 48f;
+            }
+            finally
+            {
+                GUI.enabled = previousEnabled;
+            }
+
+            GUI.Label(
+                new Rect(
+                    8f,
+                    y,
+                    width,
+                    instructionsHeight
+                ),
+                instructions,
+                wrapped
+            );
+
+            y += instructionsHeight + 14f;
+
+            GUI.Label(
+                new Rect(
+                    8f,
+                    y,
+                    width,
+                    warningHeight
+                ),
+                warning,
+                wrapped
+            );
 
             GUI.EndScrollView();
         }

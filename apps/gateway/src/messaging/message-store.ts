@@ -388,7 +388,8 @@ export class MessageStore {
                 for (const [table, column] of [
                     ["owner_sessions", "twitch_user_id"],
                     ["hud_channel_authorizations", "channel_id"],
-                    ["hud_excluded_users", "channel_id"]
+                    ["hud_excluded_users", "channel_id"],
+                    ["hud_device_owner_links", "owner_twitch_id"]
                 ]) {
                     if (tableExists.get(table)) {
                         this.db.prepare(`DELETE FROM ${table} WHERE ${column} = ?`).run(twitchUserId);

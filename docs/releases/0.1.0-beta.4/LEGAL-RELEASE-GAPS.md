@@ -55,6 +55,24 @@ Verwendungs- oder Distributionsmodell. Bei ausstehender Erlaubnis oder
 anderen Bedingungen Umfang und Laufzeiten vor Freigabe anpassen.
 [Twitch Developer Services Agreement, VI und Schedule 1 C/D.2](https://legal.twitch.com/legal/developer-agreement)
 
+### Vertragsanfrage bei Twitch Support
+
+| Feld | Stand |
+| --- | --- |
+| Fallnummer | `10714963` |
+| Betreff | Developer Services Agreement Clarification – HKC StreamConnect |
+| Automatische Eingangsbestätigung | Empfangen am 30.11.2026 um 06:05 Uhr MEZ |
+| Status | `AWAITING_TWITCH_RESPONSE` |
+
+Die Anfrage betrifft die Weitergabe von Twitch-Chat an externe HUD-Nutzer,
+die temporäre Speicherung, Replay, Deduplizierung, Betriebssicherungen
+und gegebenenfalls erforderliche zusätzliche Genehmigungen.
+
+Die automatische Eingangsbestätigung belegt den Eingang der Anfrage.
+Eine inhaltliche Antwort, eine Genehmigung und eine rechtliche Freigabe
+stehen aus. Eine interne Weiterleitung an Developer Relations oder Legal
+ist bislang unbestätigt. Phase 8.5 bleibt gesperrt.
+
 Die vollständigen Datenflüsse und Prüfpositionen sind im internen
 [Verzeichnis der Datenverarbeitungen](PROCESSING-INVENTORY.md)
 beschrieben. Regeln, technische Nachweise und Betriebsschritte stehen

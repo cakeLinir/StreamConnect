@@ -7,6 +7,7 @@ import {
 import { isIP, type AddressInfo } from "node:net";
 
 import type { DeviceStore } from "./device-store.js";
+import type { DevicePairingStore } from "./device-pairing-store.js";
 import type { HudTicketStore } from "./hud-ticket-store.js";
 
 const MAX_BODY_BYTES = 4096;
@@ -14,6 +15,7 @@ const RATE_WINDOW_MS = 60_000;
 
 export interface DeviceAuthHttpOptions {
     deviceStore: DeviceStore;
+    devicePairing?: DevicePairingStore;
     ticketStore: HudTicketStore;
     port?: number;
 }
@@ -217,6 +219,10 @@ export async function startDeviceAuthHttpServer(
     const ticketLimiter = new KeyedRateLimiter(60);
     const deviceTicketLimiter = new KeyedRateLimiter(10);
 
+    const pairingIpLimiter = new KeyedRateLimiter(10);
+    const pairingDeviceLimiter = new KeyedRateLimiter(3);
+    const globalPairingLimiter = new RateLimiter(120);
+
     const globalRegistrationLimiter = new RateLimiter(60);
     const globalTicketLimiter = new RateLimiter(600);
     const rateLimitRejections = {
@@ -233,6 +239,87 @@ export async function startDeviceAuthHttpServer(
     ): Promise<void> {
         try {
             const path = request.url;
+
+            if (path === "/api/v1/devices/pairing") {
+
+                const pairing = options.devicePairing;
+
+                if (!pairing) {
+                    respond(response, 404, {
+                        error: "NOT_FOUND"
+                    });
+                    return;
+                }
+
+                if (request.method !== "POST") {
+                    response.setHeader("Allow", "POST");
+
+                    respond(response, 405, {
+                        error: "METHOD_NOT_ALLOWED"
+                    });
+                    return;
+                }
+
+                const clientIp = resolveClientIp(request);
+
+                if (
+                    !pairingIpLimiter.allow(clientIp) ||
+                    !globalPairingLimiter.allow()
+                ) {
+                    rateLimited(response);
+                    return;
+                }
+
+                const body = await readBody(request);
+
+                if (
+                    Object.keys(body).length !== 2 ||
+                    typeof body.deviceId !== "string" ||
+                    typeof body.credential !== "string"
+                ) {
+                    throw new RequestError(
+                        400,
+                        "INVALID_AUTH_BODY"
+                    );
+                }
+
+                const identity =
+                    options.deviceStore.authenticate(
+                        body.deviceId,
+                        body.credential
+                    );
+
+                if (!identity) {
+                    respond(response, 401, {
+                        error: "DEVICE_AUTH_INVALID"
+                    });
+                    return;
+                }
+
+                if (!pairingDeviceLimiter.allow(identity.deviceId)) {
+                    rateLimited(response);
+                    return;
+                }
+
+                const issued = pairing.issue(
+                    body.deviceId,
+                    body.credential
+                );
+
+                if (!issued) {
+                    respond(response, 409, {
+                        error: "PAIRING_UNAVAILABLE"
+                    });
+                    return;
+                }
+
+                respond(response, 201, {
+                    code: issued.code,
+                    expiresAt: issued.expiresAt
+                });
+
+                return;
+            }
 
             if (
                 path !== "/api/v1/devices/register" &&
@@ -394,6 +481,8 @@ export async function startDeviceAuthHttpServer(
         registrationLimiter.cleanup();
         ticketLimiter.cleanup();
         deviceTicketLimiter.cleanup();
+        pairingIpLimiter.cleanup();
+        pairingDeviceLimiter.cleanup();
     }, 60_000);
 
     cleanupTimer.unref();

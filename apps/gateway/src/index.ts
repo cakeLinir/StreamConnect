@@ -7,6 +7,7 @@ import {
     readRetentionPolicy
 } from "./messaging/retention-service.js";
 import { DeviceStore } from "./auth/device-store.js";
+import { DevicePairingStore } from "./auth/device-pairing-store.js";
 import { startDeviceAuthHttpServer } from "./auth/device-auth-http-server.js";
 
 
@@ -161,6 +162,19 @@ function ownerHttpConfig(): {
 
 async function main(): Promise<void> {
     let devices: DeviceStore | undefined;
+    let devicePairing: DevicePairingStore | undefined;
+
+    const pairingRequested =
+        process.env.GATEWAY_ENABLE_DEVICE_PAIRING === "true";
+
+    if (
+        pairingRequested &&
+        process.env.NODE_ENV !== "test"
+    ) {
+        throw new Error(
+            "Device pairing is restricted to local integration testing."
+        );
+    }
     let deviceAuth: Awaited<
         ReturnType<typeof startDeviceAuthHttpServer>
     > | undefined;
@@ -272,6 +286,19 @@ async function main(): Promise<void> {
             }
 
             devices = new DeviceStore(databasePath);
+
+            if (pairingRequested) {
+                devicePairing = new DevicePairingStore(
+                    databasePath,
+                    devices
+                );
+            }
+        }
+
+        if (pairingRequested && !devicePairing) {
+            throw new Error(
+                "Device pairing requires device authentication."
+            );
         }
 
         hud = await startHudServer({
@@ -386,6 +413,7 @@ async function main(): Promise<void> {
                 redirectUri: ownerConfig.redirectUri,
                 port: ownerConfig.port,
                 localReleaseDirectory: process.env.GATEWAY_LOCAL_RELEASE_DIR,
+                ...(devicePairing ? { devicePairing } : {}),
                 oauth: new OwnerTwitchClient({
                     clientId: ownerConfig.clientId,
                     clientSecret: ownerConfig.clientSecret,
@@ -430,7 +458,8 @@ async function main(): Promise<void> {
             deviceAuth = await startDeviceAuthHttpServer({
                 deviceStore: devices,
                 ticketStore: tickets,
-                port: deviceAuthPort
+                port: deviceAuthPort,
+                ...(devicePairing ? { devicePairing } : {})
             });
 
             console.log(
@@ -451,6 +480,7 @@ async function main(): Promise<void> {
         const activeRetention = retention;
 
         const activeDevices = devices;
+        const activeDevicePairing = devicePairing;
         const activeDeviceAuth = deviceAuth;
 
         const activeBridge = bridge;
@@ -555,6 +585,12 @@ async function main(): Promise<void> {
 
                     try {
                         activeRegistry.close();
+                    } catch (error) {
+                        errors.push(error);
+                    }
+
+                    try {
+                        activeDevicePairing?.close();
                     } catch (error) {
                         errors.push(error);
                     }
@@ -680,6 +716,15 @@ async function main(): Promise<void> {
         } catch (cleanupError) {
             console.error(
                 "[Gateway] Authorization store cleanup failed:",
+                cleanupError
+            );
+        }
+
+        try {
+            devicePairing?.close();
+        } catch (cleanupError) {
+            console.error(
+                "[Gateway] Device pairing cleanup failed:",
                 cleanupError
             );
         }

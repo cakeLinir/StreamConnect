@@ -10,6 +10,7 @@ import { OwnerOAuthStateStore } from "./owner-oauth-state-store.js";
 import { OwnerSessionStore } from "./owner-session-store.js";
 import { OwnerTwitchClient } from "./owner-twitch-client.js";
 import type { ChannelRegistryStore } from "./channel-registry-store.js";
+import type { DevicePairingStore } from "./device-pairing-store.js";
 import {
     OWNER_DASHBOARD_HTML,
     OWNER_PORTAL_CSS,
@@ -53,6 +54,7 @@ export interface OwnerHttpServerOptions {
     states: OwnerOAuthStateStore;
     sessions: OwnerSessionStore;
     registry: ChannelRegistryStore;
+    devicePairing?: DevicePairingStore;
     requestChatAuthorization?: (
         twitchUserId: string
     ) => Promise<string>;
@@ -248,6 +250,71 @@ export async function startOwnerHttpServer(
         process.env.NODE_ENV !== "production"
             ? await loadReleasePreview(options.localReleaseDirectory)
             : undefined;
+
+    const deviceOwnerRoutes = new Set([
+        "/api/owner/devices",
+        "/api/owner/devices/claim",
+        "/api/owner/devices/rename",
+        "/api/owner/devices/unlink"
+    ]);
+
+    let pairingWindowStartedAt = Date.now();
+
+    let pairingGlobalReads = 0;
+    let pairingGlobalWrites = 0;
+
+    const pairingOwnerReads = new Map<string, number>();
+    const pairingOwnerWrites = new Map<string, number>();
+
+    function allowDeviceOwnerRequest(
+        ownerId: string,
+        write: boolean
+    ): boolean {
+        const now = Date.now();
+
+        if (
+            now < pairingWindowStartedAt ||
+            now - pairingWindowStartedAt >= 60_000
+        ) {
+            pairingWindowStartedAt = now;
+
+            pairingGlobalReads = 0;
+            pairingGlobalWrites = 0;
+
+            pairingOwnerReads.clear();
+            pairingOwnerWrites.clear();
+        }
+
+        const counters = write
+            ? pairingOwnerWrites
+            : pairingOwnerReads;
+
+        const ownerLimit = write ? 10 : 30;
+        const globalLimit = write ? 120 : 600;
+
+        const globalCount = write
+            ? pairingGlobalWrites
+            : pairingGlobalReads;
+
+        const ownerCount = counters.get(ownerId) ?? 0;
+
+        if (
+            globalCount >= globalLimit ||
+            ownerCount >= ownerLimit
+        ) {
+            return false;
+        }
+
+        counters.set(ownerId, ownerCount + 1);
+
+        if (write) {
+            pairingGlobalWrites++;
+        } else {
+            pairingGlobalReads++;
+        }
+
+        return true;
+    }
 
     const pendingBindings = new Map<
         string,
@@ -505,6 +572,235 @@ export async function startOwnerHttpServer(
 
         const token = jar.get(sessionCookieName(secure)) ?? "";
         const identity = options.sessions.get(token);
+
+        if (deviceOwnerRoutes.has(url.pathname)) {
+
+            const pairing = options.devicePairing;
+
+            if (!pairing) {
+                send(response, 404, {
+                    error: "Device management is unavailable."
+                });
+                return;
+            }
+
+            if (url.search) {
+                send(response, 400, {
+                    error: "Query parameters are not accepted."
+                });
+                return;
+            }
+
+            const isList =
+                url.pathname === "/api/owner/devices";
+
+            const expectedMethod = isList ? "GET" : "POST";
+
+            if (method !== expectedMethod) {
+                response.setHeader("Allow", expectedMethod);
+
+                send(response, 405, {
+                    error: "Method not allowed."
+                });
+                return;
+            }
+
+            if (!identity) {
+                send(response, 401, {
+                    error: "Not authenticated."
+                });
+                return;
+            }
+
+            if (
+                !isList &&
+                (
+                    request.headers.origin !== publicOrigin ||
+                    request.headers["x-hkc-owner-action"] !== "1"
+                )
+            ) {
+                send(response, 403, {
+                    error: "Cross-origin action rejected."
+                });
+                return;
+            }
+
+            if (
+                !allowDeviceOwnerRequest(
+                    identity.twitchUserId,
+                    !isList
+                )
+            ) {
+                response.setHeader("Retry-After", "60");
+
+                send(response, 429, {
+                    error: "Rate limit exceeded."
+                });
+                return;
+            }
+
+            if (isList) {
+                send(response, 200, {
+                    devices: pairing.list(
+                        identity.twitchUserId
+                    )
+                });
+
+                return;
+            }
+
+            if (
+                request.headers["content-type"]
+                    ?.split(";")[0]
+                    ?.trim()
+                    .toLowerCase() !== "application/json"
+            ) {
+                send(response, 415, {
+                    error: "JSON content type required."
+                });
+                return;
+            }
+
+            let body: Record<string, unknown>;
+
+            try {
+                body = await readJson(request);
+            } catch {
+                send(response, 400, {
+                    error: "Invalid request body."
+                });
+                return;
+            }
+
+            // The session could have expired or been revoked
+            // while the request body was being received.
+            const verifiedIdentity = options.sessions.get(token);
+
+            if (
+                !verifiedIdentity ||
+                verifiedIdentity.twitchUserId !==
+                    identity.twitchUserId
+            ) {
+                send(response, 401, {
+                    error: "Not authenticated."
+                });
+                return;
+            }
+
+            const ownerId = verifiedIdentity.twitchUserId;
+
+            try {
+
+                if (
+                    url.pathname ===
+                    "/api/owner/devices/claim"
+                ) {
+                    if (
+                        Object.keys(body).length !== 2 ||
+                        typeof body.code !== "string" ||
+                        typeof body.name !== "string"
+                    ) {
+                        send(response, 400, {
+                            error: "Code and device name required."
+                        });
+                        return;
+                    }
+
+                    if (!pairing.claim(
+                        ownerId,
+                        body.code,
+                        body.name
+                    )) {
+                        send(response, 409, {
+                            error: "Pairing code invalid or pairing unavailable."
+                        });
+                        return;
+                    }
+
+                    send(response, 201, {
+                        linked: true
+                    });
+
+                    return;
+                }
+
+                if (
+                    url.pathname ===
+                    "/api/owner/devices/rename"
+                ) {
+                    if (
+                        Object.keys(body).length !== 2 ||
+                        typeof body.deviceId !== "string" ||
+                        typeof body.name !== "string"
+                    ) {
+                        send(response, 400, {
+                            error: "Device ID and name required."
+                        });
+                        return;
+                    }
+
+                    if (!pairing.rename(
+                        ownerId,
+                        body.deviceId,
+                        body.name
+                    )) {
+                        send(response, 404, {
+                            error: "Device not found."
+                        });
+                        return;
+                    }
+
+                    send(response, 200, {
+                        renamed: true
+                    });
+
+                    return;
+                }
+
+                if (
+                    Object.keys(body).length !== 1 ||
+                    typeof body.deviceId !== "string"
+                ) {
+                    send(response, 400, {
+                        error: "Device ID required."
+                    });
+                    return;
+                }
+
+                if (!pairing.unlink(
+                    ownerId,
+                    body.deviceId
+                )) {
+                    send(response, 404, {
+                        error: "Device not found."
+                    });
+                    return;
+                }
+
+                send(response, 200, {
+                    unlinked: true
+                });
+
+            } catch (error) {
+
+                if (error instanceof TypeError) {
+                    send(response, 400, {
+                        error: "Invalid device management parameters."
+                    });
+                    return;
+                }
+
+                console.error(
+                    "[Gateway Owner] Device management action failed."
+                );
+
+                send(response, 500, {
+                    error: "Device management action failed."
+                });
+            }
+
+            return;
+        }
 
         if (method === "GET" && url.pathname === PRODUCT_PATH) {
             sendAsset(

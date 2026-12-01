@@ -66,3 +66,11 @@ credentials/
 *.dpapi.json
 bridge.env
 gateway.env
+
+/apps/client/bootstrap-phase3.1/StreamConnect.Client/bin/
+
+/apps/client/bootstrap-phase3.1/StreamConnect.Client/obj/
+
+/tests/client/bin/
+
+/tests/client/obj/
