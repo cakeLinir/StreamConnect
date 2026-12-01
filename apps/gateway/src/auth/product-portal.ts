@@ -34,7 +34,16 @@ export function renderProductPage(
                 <div><dt>SHA-256</dt><dd><code>${release.sha256}</code></dd></div>
             </dl>
             <a href="${METADATA_PATH}">Release-Metadaten (JSON)</a>` : `
-            <p class="muted">Der kostenlose Download wartet auf die Betreiberfreigabe.</p>`;
+            <button class="button button-download" type="button" disabled aria-disabled="true">
+    Client herunterladen
+</button>
+<p class="muted" role="note">
+    Der öffentliche Download ist vorübergehend deaktiviert.
+    HKC StreamConnect befindet sich aktuell in einer geschlossenen Beta.
+    Ausgewählte Tester erhalten das Clientpaket direkt vom Entwickler.
+    Der kostenlose Download wartet auf die Betreiberfreigabe.
+</p>
+<p class="muted">Private Beta: 0.1.0-beta.4 RC.3</p>`;
     const changelog = (release?.changelog ?? CHANGELOG)
         .map(entry => `<li>${escapeHtml(entry)}</li>`)
         .join("");
@@ -111,6 +120,13 @@ export function renderProductPage(
 }
 
 export const PRODUCT_PORTAL_CSS = `
+button.button-download:disabled {
+    opacity: .48;
+    cursor: not-allowed;
+    pointer-events: none;
+    filter: grayscale(.7);
+}
+
 .product .hero { gap: 48px; margin-bottom: 40px; }
 .product-links, .topbar-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .product-links { gap: 18px; }

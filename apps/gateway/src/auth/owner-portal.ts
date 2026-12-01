@@ -522,6 +522,15 @@ export const OWNER_DASHBOARD_HTML = `<!doctype html>
         </section>
 
         <section class="cc-page" data-view="downloads" hidden>
+<div class="card" role="note">
+    <strong>Geschlossene Beta</strong>
+    <p>
+        Der öffentliche Download ist derzeit deaktiviert.
+        Ausgewählte Tester erhalten das Clientpaket
+        direkt vom Entwickler.
+    </p>
+</div>
+
 
             <div class="cc-heading">
                 <p class="cc-eyebrow">AUSRÜSTUNGSLAGER</p>
