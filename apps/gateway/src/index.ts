@@ -1,3 +1,7 @@
+import {
+    readBetaAllowedDeviceIds
+} from "./auth/beta-access-policy.js";
+
 import { APP_VERSION } from "./version.js";
 import {
     readHudResourcePolicy
@@ -161,6 +165,23 @@ function ownerHttpConfig(): {
 }
 
 async function main(): Promise<void> {
+
+    const betaAllowedDeviceIds =
+        readBetaAllowedDeviceIds();
+
+    if (betaAllowedDeviceIds !== undefined) {
+
+        if (!process.env.GATEWAY_DEVICE_AUTH_PORT) {
+            throw new Error(
+                "Beta mode requires device authentication."
+            );
+        }
+
+        console.log(
+            "[Gateway] Beta access restriction enabled. Approved devices:",
+            betaAllowedDeviceIds.size
+        );
+    }
     let devices: DeviceStore | undefined;
     let devicePairing: DevicePairingStore | undefined;
 
@@ -349,6 +370,9 @@ async function main(): Promise<void> {
         }
 
         hud = await startHudServer({
+            ...(betaAllowedDeviceIds !== undefined
+                ? { betaAllowedDeviceIds }
+                : {}),
             resourcePolicy: hudResourcePolicy,
             ...(devices ? { deviceStore: devices } : {}),
             ticketStore: tickets,
@@ -501,6 +525,9 @@ async function main(): Promise<void> {
 
         if (devices && deviceAuthPort !== undefined) {
             deviceAuth = await startDeviceAuthHttpServer({
+                ...(betaAllowedDeviceIds !== undefined
+                    ? { betaAllowedDeviceIds }
+                    : {}),
                 deviceStore: devices,
                 ticketStore: tickets,
                 port: deviceAuthPort,

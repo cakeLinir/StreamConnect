@@ -14,6 +14,7 @@ const MAX_BODY_BYTES = 4096;
 const RATE_WINDOW_MS = 60_000;
 
 export interface DeviceAuthHttpOptions {
+    betaAllowedDeviceIds?: ReadonlySet<string>;
     deviceStore: DeviceStore;
     devicePairing?: DevicePairingStore;
     ticketStore: HudTicketStore;
@@ -411,6 +412,16 @@ export async function startDeviceAuthHttpServer(
                     error: "DEVICE_AUTH_INVALID"
                 });
 
+                return;
+            }
+
+            if (
+                options.betaAllowedDeviceIds !== undefined &&
+                !options.betaAllowedDeviceIds.has(identity.deviceId)
+            ) {
+                respond(response, 403, {
+                    error: "BETA_ACCESS_DENIED"
+                });
                 return;
             }
 

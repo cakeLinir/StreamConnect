@@ -49,6 +49,7 @@ import {
 } from "../filters/hud-filter-store.js";
 
 export interface HudServerOptions {
+    betaAllowedDeviceIds?: ReadonlySet<string>;
     resourcePolicy?: Readonly<HudResourcePolicy>;
     ticketStore: HudTicketStore;
     deviceStore?: DeviceStore;
@@ -133,7 +134,8 @@ export async function startHudServer(options: HudServerOptions) {
     const accessPolicy = new HudAccessPolicy(
         options.deviceStore,
         options.authorizationStore,
-        options.channelRegistry
+        options.channelRegistry,
+        options.betaAllowedDeviceIds
     );
     const selections = new Map<WebSocket, readonly string[]>();
     const ackTrackers = new Map<WebSocket, HudAckTracker>();

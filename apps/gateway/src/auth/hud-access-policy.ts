@@ -11,10 +11,23 @@ export class HudAccessPolicy {
     constructor(
         private readonly devices?: DeviceStore,
         private readonly authorizations?: ChannelAuthorizationStore,
-        private readonly registry?: ChannelRegistryStore
+        private readonly registry?: ChannelRegistryStore,
+        private readonly betaAllowedDeviceIds?: ReadonlySet<string>
     ) {}
 
     isIdentityActive(identity: HudTicketIdentity): boolean {
+
+        if (
+            this.betaAllowedDeviceIds !== undefined &&
+            (
+                identity.kind !== "device" ||
+                !this.betaAllowedDeviceIds.has(
+                    identity.recipientId
+                )
+            )
+        ) {
+            return false;
+        }
         if (identity.kind === "device") {
             return (
                 identity.recipientId === identity.streamerId &&
