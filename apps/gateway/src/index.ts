@@ -164,16 +164,63 @@ async function main(): Promise<void> {
     let devices: DeviceStore | undefined;
     let devicePairing: DevicePairingStore | undefined;
 
-    const pairingRequested =
-        process.env.GATEWAY_ENABLE_DEVICE_PAIRING === "true";
+    const pairingFlag =
+        process.env.GATEWAY_ENABLE_DEVICE_PAIRING;
 
     if (
-        pairingRequested &&
-        process.env.NODE_ENV !== "test"
+        pairingFlag !== undefined &&
+        pairingFlag !== "true" &&
+        pairingFlag !== "false"
     ) {
         throw new Error(
-            "Device pairing is restricted to local integration testing."
+            "Invalid GATEWAY_ENABLE_DEVICE_PAIRING value."
         );
+    }
+
+    const pairingRequested = pairingFlag === "true";
+
+    const ownerConfig = ownerHttpConfig();
+
+    if (pairingRequested) {
+
+        if (
+            process.env.NODE_ENV !== "test" &&
+            process.env.NODE_ENV !== "production"
+        ) {
+            throw new Error(
+                "Device pairing requires test or production mode."
+            );
+        }
+
+        if (!ownerConfig) {
+            throw new Error(
+                "Device pairing requires owner authentication."
+            );
+        }
+
+        const deviceAuthPortRaw =
+            process.env.GATEWAY_DEVICE_AUTH_PORT;
+
+        if (
+            !deviceAuthPortRaw ||
+            !/^\d+$/.test(deviceAuthPortRaw) ||
+            !Number.isInteger(Number(deviceAuthPortRaw)) ||
+            Number(deviceAuthPortRaw) < 1 ||
+            Number(deviceAuthPortRaw) > 65535
+        ) {
+            throw new Error(
+                "Device pairing requires a valid device authentication port."
+            );
+        }
+
+        if (
+            process.env.NODE_ENV === "production" &&
+            new URL(ownerConfig.publicOrigin).protocol !== "https:"
+        ) {
+            throw new Error(
+                "Production device pairing requires HTTPS owner authentication."
+            );
+        }
     }
     let deviceAuth: Awaited<
         ReturnType<typeof startDeviceAuthHttpServer>
@@ -400,8 +447,6 @@ async function main(): Promise<void> {
             });
             console.log(`[Gateway] Local admin listening on http://127.0.0.1:${localAdmin.port}`);
         }
-
-        const ownerConfig = ownerHttpConfig();
 
         if (ownerConfig) {
             const activeHudForPublication = hud;
