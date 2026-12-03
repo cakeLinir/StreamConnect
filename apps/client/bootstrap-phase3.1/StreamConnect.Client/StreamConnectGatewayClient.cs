@@ -37,6 +37,18 @@ namespace HKC.StreamConnect.Client
         private volatile bool _connecting;
         private volatile bool _destroyed;
         private volatile bool _authorizationRejected;
+        private volatile bool _betaAccessPending;
+        private volatile string _deviceReference = "";
+
+        public bool IsBetaAccessPending
+        {
+            get { return _betaAccessPending; }
+        }
+
+        public string DeviceReference
+        {
+            get { return _deviceReference; }
+        }
         private volatile string _connectionStatus = "Offline";
 
         private int _retryAttempt;
@@ -508,6 +520,7 @@ namespace HKC.StreamConnect.Client
                 _socket.State == WebSocketState.Open)
                 return;
 
+            _betaAccessPending = false;
             _connecting = true;
             _sessionReady = false;
             _connectionStatus = "Authentifizierung";
@@ -537,13 +550,23 @@ namespace HKC.StreamConnect.Client
 
                 string ticket = await auth.RequestTicketAsync(
                     QueueLog,
-                    cancellationToken
+                    cancellationToken,
+                    reference => _deviceReference = reference
                 ).ConfigureAwait(false);
 
                 await ConnectAsync(
                     ticket,
                     cancellationToken
                 ).ConfigureAwait(false);
+            }
+            catch (StreamConnectBetaPendingException)
+            {
+                _betaAccessPending = true;
+                _connectionStatus = "Beta-Freigabe ausstehend";
+
+                QueueLog(
+                    "Beta access pending. Manual retry required."
+                );
             }
             catch (StreamConnectDeviceRejectedException)
             {
@@ -575,7 +598,9 @@ namespace HKC.StreamConnect.Client
 
                 _connecting = false;
 
-                if (!_destroyed && !_authorizationRejected)
+                if (!_destroyed &&
+                    !_authorizationRejected &&
+                    !_betaAccessPending)
                 {
                     _connectionStatus = "Warte auf Reconnect";
                     _retryRequested = true;

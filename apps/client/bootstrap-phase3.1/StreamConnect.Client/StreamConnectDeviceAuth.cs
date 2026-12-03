@@ -9,6 +9,14 @@ using Newtonsoft.Json.Linq;
 
 namespace HKC.StreamConnect.Client
 {
+    internal sealed class StreamConnectBetaPendingException : Exception
+    {
+        public StreamConnectBetaPendingException()
+            : base("Beta access pending.")
+        {
+        }
+    }
+
     internal sealed class StreamConnectDeviceRejectedException
         : Exception
     {
@@ -129,7 +137,8 @@ namespace HKC.StreamConnect.Client
 
         public async Task<string> RequestTicketAsync(
             Action<string> log,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            Action<string> onDeviceReference = null)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -179,6 +188,19 @@ namespace HKC.StreamConnect.Client
                     else
                     {
                         log("Existing protected device credential loaded.");
+                    }
+
+                    if (onDeviceReference != null &&
+                        System.Text.RegularExpressions.Regex.IsMatch(
+                            credential.DeviceId,
+                            @"^device:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+                        ))
+                    {
+                        onDeviceReference(
+                            credential.DeviceId.Substring(
+                                credential.DeviceId.Length - 12
+                            )
+                        );
                     }
 
                     JObject result = await PostAsync(
@@ -419,6 +441,32 @@ namespace HKC.StreamConnect.Client
                 cancellationToken
             ).ConfigureAwait(false))
             {
+                if (response.StatusCode == HttpStatusCode.Forbidden &&
+                    path == "/api/v1/hud/ticket")
+                {
+                    JObject denial = null;
+
+                    try
+                    {
+                        denial = JObject.Parse(
+                            await response.Content
+                                .ReadAsStringAsync()
+                                .ConfigureAwait(false)
+                        );
+                    }
+                    catch (JsonException)
+                    {
+                        // Do not log response content.
+                    }
+
+                    if (denial != null &&
+                        denial.Value<string>("error") ==
+                            "BETA_ACCESS_DENIED")
+                    {
+                        throw new StreamConnectBetaPendingException();
+                    }
+                }
+
                 if (response.StatusCode == HttpStatusCode.Unauthorized)
                     throw new StreamConnectDeviceRejectedException();
 

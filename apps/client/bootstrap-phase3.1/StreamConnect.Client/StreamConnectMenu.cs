@@ -1390,9 +1390,49 @@ namespace HKC.StreamConnect.Client
 
         private void DrawConnection(Rect viewport)
         {
-            float contentHeight = 310f;
+            float contentHeight = 310f + 114f;
             BeginPageScroll(viewport, contentHeight);
             float width = viewport.width - 42f;
+
+            string reference = _gateway == null
+                ? ""
+                : _gateway.DeviceReference;
+
+            bool hasReference =
+                !string.IsNullOrEmpty(reference);
+
+            string betaStatus = _gateway == null
+                ? "Nicht verfuegbar"
+                : _gateway.IsBetaAccessPending
+                    ? "Freigabe ausstehend"
+                    : _gateway.IsAuthorizationRejected
+                        ? "Geraet abgelehnt"
+                        : _gateway.IsReady
+                            ? "Zugang bestaetigt"
+                            : "Noch nicht bestaetigt";
+
+            GUI.Label(
+                new Rect(8f, 8f, width, 28f),
+                "Beta-Zulassung: " + betaStatus
+            );
+
+            GUI.Label(
+                new Rect(8f, 42f, width, 28f),
+                "Geraetereferenz: " +
+                    (hasReference ? reference : "Noch nicht registriert")
+            );
+
+            bool previousEnabled = GUI.enabled;
+            GUI.enabled = previousEnabled && hasReference;
+
+            if (GUI.Button(
+                new Rect(8f, 76f, width, 30f),
+                "Geraetereferenz kopieren"))
+            {
+                GUIUtility.systemCopyBuffer = reference;
+            }
+
+            GUI.enabled = previousEnabled;
 
             string status = _gateway == null
                 ? "Nicht verfuegbar"
@@ -1407,15 +1447,15 @@ namespace HKC.StreamConnect.Client
                         : "Ausstehend";
 
             GUI.Label(
-                new Rect(8f, 8f, width, 28f),
+                new Rect(8f, 8f + 114f, width, 28f),
                 "Gateway-Status: " + status
             );
             GUI.Label(
-                new Rect(8f, 42f, width, 28f),
+                new Rect(8f, 42f + 114f, width, 28f),
                 "Geraeteauthentifizierung: " + authentication
             );
             GUI.Label(
-                new Rect(8f, 76f, width, 28f),
+                new Rect(8f, 76f + 114f, width, 28f),
                 "Client-Version: " + GetClientVersion()
             );
 
@@ -1423,25 +1463,27 @@ namespace HKC.StreamConnect.Client
             GUI.enabled = _gateway != null &&
                 !_gateway.IsAuthorizationRejected;
             if (GUI.Button(
-                new Rect(8f, 116f, width, 34f),
-                "Neu verbinden"))
+                new Rect(8f, 116f + 114f, width, 34f),
+                (_gateway != null && _gateway.IsBetaAccessPending)
+                    ? "Freigabe erneut pruefen"
+                    : "Neu verbinden"))
             {
                 _gateway.RequestReconnect();
             }
             GUI.enabled = enabled;
 
             GUI.Label(
-                new Rect(8f, 166f, width, 28f),
+                new Rect(8f, 166f + 114f, width, 28f),
                 "Twitch-Integration"
             );
             if (GUI.Button(
-                new Rect(8f, 198f, width, 34f),
+                new Rect(8f, 198f + 114f, width, 34f),
                 "Mit Twitch verbinden"))
             {
                 Application.OpenURL(TwitchConnectUrl);
             }
             if (GUI.Button(
-                new Rect(8f, 240f, width, 34f),
+                new Rect(8f, 240f + 114f, width, 34f),
                 "Creator-Dashboard oeffnen"))
             {
                 Application.OpenURL(CreatorDashboardUrl);

@@ -8,6 +8,6 @@ namespace HKC.StreamConnect.Client
 {
     internal static class ClientVersion
     {
-        internal const string Value = "0.1.0-beta.4";
+        internal const string Value = "0.1.0-beta.4-rc.4";
     }
 }
