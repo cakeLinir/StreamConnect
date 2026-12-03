@@ -1,5 +1,9 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { timingSafeEqual } from "node:crypto";
+import {
+    PrivacyJournal,
+    isOperationId
+} from "./privacy-journal.js";
 import type { AddressInfo } from "node:net";
 import type { HudTicketStore } from "../auth/hud-ticket-store.js";
 import type { ChannelAuthorizationStore } from "../auth/channel-authorization-store.js";
@@ -9,6 +13,7 @@ export interface LocalAdminOptions {
     authorizations: ChannelAuthorizationStore;
     secret: string;
     port: number;
+    privacyJournalPath?: string;
     applyPrivacyAction?: (
         action: "erase-author" | "opt-out-author" | "remove-channel",
         twitchUserId: string
@@ -16,6 +21,8 @@ export interface LocalAdminOptions {
 }
 
 function reply(res: ServerResponse, status: number, body: object): void {
+    if (res.destroyed || res.writableEnded) return;
+
     res.writeHead(status, {
         "content-type": "application/json; charset=utf-8",
         "cache-control": "no-store",
@@ -42,13 +49,51 @@ export async function startLocalAdminServer(options: LocalAdminOptions) {
     if (!Number.isInteger(options.port) || options.port < 1 || options.port > 65535) {
         throw new Error("Invalid GATEWAY_LOCAL_ADMIN_PORT.");
     }
+    const production =
+        process.env.NODE_ENV === "production";
+
+    if (
+        production &&
+        (
+            !options.privacyJournalPath ||
+            !options.applyPrivacyAction
+        )
+    ) {
+        throw new Error(
+            "Production admin requires a privacy journal and executor."
+        );
+    }
+
+    const journal = options.privacyJournalPath
+
+        ? new PrivacyJournal(
+            options.privacyJournalPath
+        )
+
+        : undefined;
+
     const secret = Buffer.from(options.secret, "utf8");
     const server = createServer(async (req, res) => {
         if (!authorized(req, secret)) {
             reply(res, 401, { error: "Unauthorized" });
             return;
         }
-        if (req.method !== "POST" || !["/admin/grant", "/admin/revoke", "/admin/ticket", "/admin/privacy"].includes(req.url ?? "")) {
+        const allowedPaths = journal
+            ? [
+                "/admin/privacy",
+                "/admin/privacy/status"
+            ]
+            : [
+                "/admin/grant",
+                "/admin/revoke",
+                "/admin/ticket",
+                "/admin/privacy"
+            ];
+
+        if (
+            req.method !== "POST" ||
+            !allowedPaths.includes(req.url ?? "")
+        ) {
             reply(res, 404, { error: "Not found" });
             return;
         }
@@ -70,6 +115,87 @@ export async function startLocalAdminServer(options: LocalAdminOptions) {
                 return;
             }
             const body = data as Record<string, unknown>;
+
+            if (
+                journal &&
+                req.url === "/admin/privacy/status"
+            ) {
+                if (
+                    Object.keys(body).length !== 1 ||
+                    !isOperationId(body.operationId)
+                ) {
+                    reply(res, 400, {
+                        error: "Invalid operation ID"
+                    });
+                    return;
+                }
+
+                const operation = journal.read(
+                    body.operationId
+                );
+
+                if (!operation) {
+                    reply(res, 404, {
+                        error: "Operation not found"
+                    });
+                    return;
+                }
+
+                reply(res, 200, operation);
+
+                return;
+            }
+
+            if (
+                journal &&
+                req.url === "/admin/privacy"
+            ) {
+
+                const action = body.action;
+                const subject = body.twitchUserId;
+                const operationId = body.operationId;
+
+                if (
+                    Object.keys(body).length !== 4 ||
+                    (
+                        action !== "erase-author" &&
+                        action !== "opt-out-author" &&
+                        action !== "remove-channel"
+                    ) ||
+                    typeof subject !== "string" ||
+                    !/^[1-9][0-9]{0,31}$/.test(subject) ||
+                    !isOperationId(operationId) ||
+                    body.confirmation !==
+                        `${action} ${subject} ${operationId}`
+                ) {
+                    reply(res, 400, {
+                        error: "Explicit privacy confirmation required"
+                    });
+                    return;
+                }
+
+                if (!options.applyPrivacyAction) {
+                    reply(res, 503, {
+                        error: "Privacy executor unavailable"
+                    });
+                    return;
+                }
+
+                const result = await journal.execute(
+                    operationId,
+                    action,
+                    subject,
+                    options.applyPrivacyAction
+                );
+
+                reply(
+                    res,
+                    result.status,
+                    result.body
+                );
+
+                return;
+            }
             if (req.url === "/admin/privacy") {
                 const action = body.action;
                 const twitchUserId = body.twitchUserId;
@@ -120,6 +246,12 @@ export async function startLocalAdminServer(options: LocalAdminOptions) {
             }
         }
     });
+
+    server.requestTimeout = 10_000;
+    server.headersTimeout = 5_000;
+    server.keepAliveTimeout = 5_000;
+    server.maxConnections = 32;
+
     try {
         await new Promise<void>((resolve, reject) => {
             server.once("error", reject);
@@ -130,6 +262,7 @@ export async function startLocalAdminServer(options: LocalAdminOptions) {
         });
     } catch (error) {
         server.close();
+        journal?.close();
         throw error;
     }
     const address = server.address() as AddressInfo;
@@ -137,7 +270,19 @@ export async function startLocalAdminServer(options: LocalAdminOptions) {
         port: address.port,
         close(): Promise<void> {
             return new Promise<void>((resolve, reject) => {
-                server.close(error => error ? reject(error) : resolve());
+                server.close(error => {
+                    if (error) {
+                        reject(error);
+                        return;
+                    }
+
+                    try {
+                        journal?.close();
+                        resolve();
+                    } catch (closeError) {
+                        reject(closeError);
+                    }
+                });
             });
         }
     };

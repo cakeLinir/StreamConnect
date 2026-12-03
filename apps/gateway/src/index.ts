@@ -457,6 +457,12 @@ async function main(): Promise<void> {
                 authorizations,
                 secret: adminSecret,
                 port: Number(adminPortRaw),
+                ...(process.env.GATEWAY_PRIVACY_JOURNAL_PATH
+                    ? {
+                        privacyJournalPath:
+                            process.env.GATEWAY_PRIVACY_JOURNAL_PATH
+                    }
+                    : {}),
                 async applyPrivacyAction(action, twitchUserId) {
                     const deletedMessages = messages.applyPrivacyAction(action, twitchUserId);
                     if (action === "remove-channel") {
