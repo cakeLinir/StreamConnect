@@ -3,7 +3,8 @@ import { timingSafeEqual, randomUUID } from "node:crypto";
 import {
     PrivacyJournal,
     isOperationId,
-    type OperatorPrivacyAction
+    type OperatorPrivacyAction,
+    type PrivacyReceiptReader
 } from "./privacy-journal.js";
 import type { AddressInfo } from "node:net";
 import type { HudTicketStore } from "../auth/hud-ticket-store.js";
@@ -16,13 +17,16 @@ export interface LocalAdminOptions {
     port: number;
     privacyJournalPath?: string;
 
+    privacyReceipt?: PrivacyReceiptReader;
+
     privacyPreview?: (
         action: OperatorPrivacyAction,
         twitchUserId: string
     ) => object;
     applyPrivacyAction?: (
         action: "erase-author" | "opt-out-author" | "remove-channel",
-        twitchUserId: string
+        twitchUserId: string,
+        operationId?: string
     ) => Promise<{ deletedMessages: number; remote?: string }>;
 }
 
@@ -71,6 +75,15 @@ export async function startLocalAdminServer(options: LocalAdminOptions) {
         );
     }
 
+    if (
+        options.privacyJournalPath &&
+        !options.privacyReceipt
+    ) {
+        throw new Error(
+            "Guarded admin requires a privacy receipt reader."
+        );
+    }
+
     const journal = options.privacyJournalPath
 
         ? new PrivacyJournal(
@@ -109,7 +122,8 @@ export async function startLocalAdminServer(options: LocalAdminOptions) {
             ? [
                 "/admin/privacy",
                 "/admin/privacy/status",
-                "/admin/privacy/preview"
+                "/admin/privacy/preview",
+                "/admin/privacy/reconcile"
             ]
             : [
                 "/admin/grant",
@@ -158,6 +172,46 @@ export async function startLocalAdminServer(options: LocalAdminOptions) {
                 return;
             }
             const body = data as Record<string, unknown>;
+
+            if (
+                journal &&
+                req.url === "/admin/privacy/reconcile"
+            ) {
+
+                const operationId = body.operationId;
+
+                if (
+                    Object.keys(body).length !== 2 ||
+                    !isOperationId(operationId) ||
+                    body.confirmation !==
+                        `reconcile ${operationId}`
+                ) {
+                    reply(res, 400, {
+                        error: "Explicit reconciliation confirmation required"
+                    });
+                    return;
+                }
+
+                if (!options.privacyReceipt) {
+                    reply(res, 503, {
+                        error: "Privacy receipt reader unavailable"
+                    });
+                    return;
+                }
+
+                const result = journal.reconcile(
+                    operationId,
+                    options.privacyReceipt
+                );
+
+                reply(
+                    res,
+                    result.status,
+                    result.body
+                );
+
+                return;
+            }
 
             if (
                 journal &&

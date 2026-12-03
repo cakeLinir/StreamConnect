@@ -520,8 +520,22 @@ async function main(): Promise<void> {
                     return preview;
                 },
 
-                async applyPrivacyAction(action, twitchUserId) {
-                    const deletedMessages = messages.applyPrivacyAction(action, twitchUserId);
+                privacyReceipt(operationId) {
+                    return messages.readPrivacyReceipt(operationId);
+                },
+
+                async applyPrivacyAction(
+                    action,
+                    twitchUserId,
+                    operationId
+                ) {
+
+                    const deletedMessages =
+                        messages.applyPrivacyAction(
+                            action,
+                            twitchUserId,
+                            operationId
+                        );
                     if (action === "remove-channel") {
                         privacyHud.refreshChannelPublication(twitchUserId);
                     }

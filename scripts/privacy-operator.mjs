@@ -67,6 +67,27 @@ function printResult(response, operationId) {
         httpStatus: response.status,
         state: result.state ?? null,
 
+        action: ACTIONS.has(result.action)
+            ? result.action
+            : null,
+
+        twitchUserId:
+            typeof result.twitchUserId === "string" &&
+            /^[1-9][0-9]{0,31}$/.test(result.twitchUserId)
+                ? result.twitchUserId
+                : null,
+
+        reconciledAt:
+            typeof result.reconciledAt === "string"
+                ? result.reconciledAt
+                : null,
+
+        reconciledFrom:
+            result.reconciledFrom === "started" ||
+            result.reconciledFrom === "uncertain"
+                ? result.reconciledFrom
+                : null,
+
         deletedMessages:
             Number.isSafeInteger(
                 result.deletedMessages
@@ -85,6 +106,150 @@ function printResult(response, operationId) {
 async function main() {
 
     const args = process.argv.slice(2);
+
+    if (
+        args.length === 2 &&
+        args[0] === "reconcile" &&
+        validOperationId(args[1])
+    ) {
+
+        if (!stdin.isTTY || !stdout.isTTY) {
+            throw new Error(
+                "Interactive operator terminal required."
+            );
+        }
+
+        const operationId = args[1];
+        const secret = getSecret();
+
+        const existing = await request(
+            "/admin/privacy/status",
+            { operationId },
+            secret
+        );
+
+        if (
+            existing.status !== 200 ||
+            existing.result.operationId !== operationId ||
+            ![
+                "started",
+                "uncertain"
+            ].includes(existing.result.state)
+        ) {
+            throw new Error(
+                "Operation cannot be reconciled."
+            );
+        }
+
+        printResult(existing, operationId);
+
+        const confirmation =
+            `reconcile ${operationId}`;
+
+        console.log(
+            "\nReconciliation does not execute another deletion."
+        );
+
+        console.log(
+            "A matching transaction receipt is required."
+        );
+
+        console.log(
+            "Remote authorization is not verified by this operation."
+        );
+
+        console.log(
+            "\nType the following confirmation:"
+        );
+
+        console.log(confirmation);
+
+        const reader = createInterface({
+            input: stdin,
+            output: stdout
+        });
+
+        let entered;
+
+        try {
+            entered = await reader.question(
+                "Confirmation: "
+            );
+        } finally {
+            reader.close();
+        }
+
+        if (entered !== confirmation) {
+            console.log("Reconciliation cancelled.");
+            return;
+        }
+
+        try {
+
+            const result = await request(
+                "/admin/privacy/reconcile",
+                {
+                    operationId,
+                    confirmation
+                },
+                secret
+            );
+
+            printResult(result, operationId);
+
+            if (
+                result.result.operationId === operationId &&
+                result.status === 200 &&
+                result.result.state === "completed"
+            ) {
+                console.log(
+                    "PRIVACY_RECONCILIATION_COMPLETED"
+                );
+                return;
+            }
+
+            if (
+                result.result.operationId === operationId &&
+                result.status === 202 &&
+                result.result.state ===
+                    "verification-required"
+            ) {
+                console.log(
+                    "PRIVACY_LOCAL_RECONCILIATION_COMPLETED_REMOTE_PENDING"
+                );
+                process.exitCode = 2;
+                return;
+            }
+
+            const knownErrors = [
+                "OPERATION_IN_PROGRESS",
+                "NO_TRANSACTION_RECEIPT",
+                "TRANSACTION_RECEIPT_MISMATCH",
+                "OPERATION_NOT_RECONCILABLE",
+                "OPERATION_STATE_CHANGED"
+            ];
+
+            if (knownErrors.includes(result.result.error)) {
+                console.error(result.result.error);
+            }
+
+            console.error(
+                "Reconciliation not confirmed. Inspect operation status."
+            );
+
+            process.exitCode = 2;
+
+        } catch {
+
+            console.error(
+                "Reconciliation outcome unknown. Inspect operation status."
+            );
+
+            process.exitCode = 2;
+        }
+
+        return;
+    }
 
     if (
         args.length === 2 &&
@@ -120,7 +285,7 @@ async function main() {
         !/^[1-9][0-9]{0,31}$/.test(args[1])
     ) {
         throw new Error(
-            "Usage: privacy-operator.mjs ACTION TWITCH_USER_ID or status OPERATION_ID"
+            "Usage: privacy-operator.mjs ACTION TWITCH_USER_ID or status OPERATION_ID or reconcile OPERATION_ID"
         );
     }
 

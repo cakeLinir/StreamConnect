@@ -331,7 +331,66 @@ export class MessageStore {
         `).run(twitchUserId);
     }
 
-    applyPrivacyAction(action: PrivacyAction, twitchUserId: string): number {
+    readPrivacyReceipt(operationId: string): {
+        operationId: string;
+        action: string;
+        twitchUserId: string;
+        deletedMessages: number;
+        recordedAt: string;
+    } | undefined {
+
+        if (
+            !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(operationId)
+        ) {
+            throw new Error("Invalid privacy operation ID.");
+        }
+
+        const exists = this.db.prepare(`
+            SELECT 1
+            FROM sqlite_master
+            WHERE type = 'table'
+              AND name = 'privacy_execution_receipts'
+        `).get();
+
+        if (!exists) return undefined;
+
+        return this.db.prepare(`
+            SELECT
+                operation_id AS operationId,
+                action,
+                twitch_user_id AS twitchUserId,
+                deleted_messages AS deletedMessages,
+                recorded_at AS recordedAt
+            FROM privacy_execution_receipts
+            WHERE operation_id = ?
+        `).get(operationId) as unknown as {
+            operationId: string;
+            action: string;
+            twitchUserId: string;
+            deletedMessages: number;
+            recordedAt: string;
+        } | undefined;
+    }
+
+    applyPrivacyAction(
+        action: PrivacyAction,
+        twitchUserId: string,
+        operationId?: string
+    ): number {
+
+        if (
+            operationId !== undefined &&
+            (
+                !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(operationId) ||
+                ![
+                    "erase-author",
+                    "opt-out-author",
+                    "remove-channel"
+                ].includes(action)
+            )
+        ) {
+            throw new Error("Invalid guarded privacy operation.");
+        }
         if (!/^[1-9][0-9]{0,31}$/.test(twitchUserId)) {
             throw new Error("Verified Twitch user ID is required.");
         }
@@ -399,6 +458,46 @@ export class MessageStore {
                     DELETE FROM privacy_subjects WHERE mode IN ('pause-channel', 'channel-cutoff') AND twitch_user_id = ?
                 `).run(twitchUserId);
             }
+            if (operationId !== undefined) {
+
+                // This table creation and receipt insertion
+                // participate in the SAME transaction as deletion.
+                this.db.exec(`
+                    CREATE TABLE IF NOT EXISTS
+                        privacy_execution_receipts (
+                            operation_id TEXT PRIMARY KEY,
+                            action TEXT NOT NULL CHECK (
+                                action IN (
+                                    'erase-author',
+                                    'opt-out-author',
+                                    'remove-channel'
+                                )
+                            ),
+                            twitch_user_id TEXT NOT NULL,
+                            deleted_messages INTEGER NOT NULL
+                                CHECK (deleted_messages >= 0),
+                            recorded_at TEXT NOT NULL
+                        );
+                `);
+
+                this.db.prepare(`
+                    INSERT INTO privacy_execution_receipts (
+                        operation_id,
+                        action,
+                        twitch_user_id,
+                        deleted_messages,
+                        recorded_at
+                    )
+                    VALUES (?, ?, ?, ?, ?)
+                `).run(
+                    operationId,
+                    action,
+                    twitchUserId,
+                    Number(result.changes),
+                    new Date().toISOString()
+                );
+            }
+
             this.db.exec("COMMIT");
             return Number(result.changes);
         } catch (error) {

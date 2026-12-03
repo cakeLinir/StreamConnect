@@ -13,8 +13,21 @@ export interface PrivacyExecutionResult {
 
 export type PrivacyExecutor = (
     action: OperatorPrivacyAction,
-    twitchUserId: string
+    twitchUserId: string,
+    operationId: string
 ) => Promise<PrivacyExecutionResult>;
+
+export interface PrivacyExecutionReceipt {
+    operationId: string;
+    action: string;
+    twitchUserId: string;
+    deletedMessages: number;
+    recordedAt: string;
+}
+
+export type PrivacyReceiptReader = (
+    operationId: string
+) => PrivacyExecutionReceipt | undefined;
 
 export function isOperationId(
     value: unknown
@@ -26,6 +39,8 @@ export function isOperationId(
 export class PrivacyJournal {
 
     private readonly db: DatabaseSync;
+
+    private readonly activeOperations = new Set<string>();
 
     constructor(path: string) {
 
@@ -113,6 +128,28 @@ export class PrivacyJournal {
                 );
             `);
 
+            const columns = this.db.prepare(
+                "PRAGMA table_info(privacy_operations)"
+            ).all();
+
+            if (!columns.some(column =>
+                column.name === "reconciled_at"
+            )) {
+                this.db.exec(`
+                    ALTER TABLE privacy_operations
+                    ADD COLUMN reconciled_at TEXT
+                `);
+            }
+
+            if (!columns.some(column =>
+                column.name === "reconciled_from"
+            )) {
+                this.db.exec(`
+                    ALTER TABLE privacy_operations
+                    ADD COLUMN reconciled_from TEXT
+                `);
+            }
+
             const integrity = this.db.prepare(
                 "PRAGMA integrity_check"
             ).all();
@@ -145,7 +182,9 @@ export class PrivacyJournal {
                 started_at AS startedAt,
                 finished_at AS finishedAt,
                 deleted_messages AS deletedMessages,
-                remote_state AS remote
+                remote_state AS remote,
+                reconciled_at AS reconciledAt,
+                reconciled_from AS reconciledFrom
             FROM privacy_operations
             WHERE operation_id = ?
         `).get(operationId);
@@ -206,12 +245,15 @@ export class PrivacyJournal {
             };
         }
 
+        this.activeOperations.add(operationId);
+
         try {
 
             // The journal entry is committed before apply().
             const result = await apply(
                 action,
-                twitchUserId
+                twitchUserId,
+                operationId
             );
 
             if (
@@ -317,7 +359,154 @@ export class PrivacyJournal {
                     error: "VERIFICATION_REQUIRED"
                 }
             };
+
+        } finally {
+
+            this.activeOperations.delete(operationId);
         }
+    }
+
+    reconcile(
+        operationId: string,
+        readReceipt: PrivacyReceiptReader
+    ): {
+        status: number;
+        body: object;
+    } {
+
+        if (!isOperationId(operationId)) {
+            return {
+                status: 400,
+                body: { error: "INVALID_OPERATION_ID" }
+            };
+        }
+
+        if (this.activeOperations.has(operationId)) {
+            return {
+                status: 409,
+                body: {
+                    operationId,
+                    error: "OPERATION_IN_PROGRESS"
+                }
+            };
+        }
+
+        const operation = this.read(operationId);
+
+        if (!operation) {
+            return {
+                status: 404,
+                body: {
+                    operationId,
+                    error: "OPERATION_NOT_FOUND"
+                }
+            };
+        }
+
+        if (
+            operation.state !== "started" &&
+            operation.state !== "uncertain"
+        ) {
+            return {
+                status: 409,
+                body: {
+                    operationId,
+                    state: operation.state,
+                    error: "OPERATION_NOT_RECONCILABLE"
+                }
+            };
+        }
+
+        const receipt = readReceipt(operationId);
+
+        if (!receipt) {
+            return {
+                status: 409,
+                body: {
+                    operationId,
+                    state: operation.state,
+                    error: "NO_TRANSACTION_RECEIPT"
+                }
+            };
+        }
+
+        if (
+            receipt.operationId !== operationId ||
+            receipt.action !== operation.action ||
+            receipt.twitchUserId !== operation.twitchUserId ||
+            !Number.isSafeInteger(receipt.deletedMessages) ||
+            receipt.deletedMessages < 0 ||
+            !Number.isFinite(Date.parse(receipt.recordedAt))
+        ) {
+            return {
+                status: 409,
+                body: {
+                    operationId,
+                    state: operation.state,
+                    error: "TRANSACTION_RECEIPT_MISMATCH"
+                }
+            };
+        }
+
+        // A local receipt is NOT proof of a remote
+        // Twitch authorization revocation.
+
+        const pending =
+            receipt.action === "remove-channel";
+
+        const state = pending
+            ? "verification-required"
+            : "completed";
+
+        const remote = pending
+            ? "verification-required"
+            : null;
+
+        const reconciledAt =
+            new Date().toISOString();
+
+        const result = this.db.prepare(`
+            UPDATE privacy_operations
+            SET state = ?,
+                finished_at = COALESCE(finished_at, ?),
+                deleted_messages = ?,
+                remote_state = ?,
+                reconciled_at = ?,
+                reconciled_from = ?
+            WHERE operation_id = ?
+              AND state = ?
+        `).run(
+            state,
+            reconciledAt,
+            receipt.deletedMessages,
+            remote,
+            reconciledAt,
+            operation.state,
+            operationId,
+            operation.state
+        );
+
+        if (result.changes !== 1) {
+            return {
+                status: 409,
+                body: {
+                    operationId,
+                    error: "OPERATION_STATE_CHANGED"
+                }
+            };
+        }
+
+        return {
+            status: pending ? 202 : 200,
+            body: {
+                operationId,
+                state,
+                deletedMessages: receipt.deletedMessages,
+                remote,
+                reconciledAt,
+                reconciledFrom: operation.state
+            }
+        };
     }
 
     close(): void {

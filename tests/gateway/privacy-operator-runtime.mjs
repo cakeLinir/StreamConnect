@@ -155,6 +155,12 @@ async function withFixture(run) {
 
             privacyJournalPath: journal,
 
+            privacyReceipt(operationId) {
+                return messages.readPrivacyReceipt(
+                    operationId
+                );
+            },
+
             privacyPreview(action, subject) {
 
                 return previewPrivacyAction(
@@ -166,7 +172,8 @@ async function withFixture(run) {
 
             async applyPrivacyAction(
                 action,
-                subject
+                subject,
+                operationId
             ) {
 
                 callbacks++;
@@ -201,7 +208,8 @@ async function withFixture(run) {
                 const deletedMessages =
                     messages.applyPrivacyAction(
                         action,
-                        subject
+                        subject,
+                        operationId
                     );
 
                 if (failAfterApply) {
@@ -1152,6 +1160,560 @@ test(
                 context.callbacks(),
                 0
             );
+        });
+    }
+);
+
+function reconcileRequest(context, operation) {
+
+    return context.post(
+        "/admin/privacy/reconcile",
+        {
+            operationId: operation.operationId,
+            confirmation:
+                `reconcile ${operation.operationId}`
+        }
+    );
+}
+
+function readActualReceipt(context, operationId) {
+
+    return context.options.privacyReceipt(
+        operationId
+    );
+}
+
+function seedInterruptedIntent(context, operation) {
+
+    const audit = new DatabaseSync(
+        context.journal
+    );
+
+    try {
+
+        audit.prepare(`
+            INSERT INTO privacy_operations (
+                operation_id,
+                action,
+                twitch_user_id,
+                state,
+                started_at
+            )
+            VALUES (?, ?, ?, 'started', ?)
+        `).run(
+            operation.operationId,
+            operation.action,
+            operation.twitchUserId,
+            new Date().toISOString()
+        );
+
+    } finally {
+
+        audit.close();
+    }
+}
+
+test(
+    "Committed erasure is reconciled after restart without executing again",
+    async () => {
+
+        await withFixture(async context => {
+
+            context.setFailure();
+
+            const operation =
+                await context.operation();
+
+            const failed = await context.post(
+                "/admin/privacy",
+                operation
+            );
+
+            assert.equal(failed.status, 500);
+            assert.equal(failed.body.state, "uncertain");
+
+            const receipt = readActualReceipt(
+                context,
+                operation.operationId
+            );
+
+            assert.equal(
+                receipt.deletedMessages,
+                1
+            );
+
+            assert.equal(
+                receipt.twitchUserId,
+                SUBJECT
+            );
+
+            assert.equal(context.messageCount(), 1);
+            assert.equal(context.callbacks(), 1);
+
+            await context.restart();
+
+            const resolved = await reconcileRequest(
+                context,
+                operation
+            );
+
+            assert.equal(resolved.status, 200);
+            assert.equal(resolved.body.state, "completed");
+            assert.equal(resolved.body.deletedMessages, 1);
+
+            assert.equal(
+                resolved.body.reconciledFrom,
+                "uncertain"
+            );
+
+            assert.equal(context.callbacks(), 1);
+            assert.equal(context.messageCount(), 1);
+
+            await context.restart();
+
+            const status = await context.post(
+                "/admin/privacy/status",
+                {
+                    operationId:
+                        operation.operationId
+                }
+            );
+
+            assert.equal(status.status, 200);
+            assert.equal(status.body.state, "completed");
+
+            assert.equal(
+                status.body.reconciledFrom,
+                "uncertain"
+            );
+
+            assert.ok(status.body.reconciledAt);
+
+            const repeated = await reconcileRequest(
+                context,
+                operation
+            );
+
+            assert.equal(repeated.status, 409);
+            assert.equal(context.callbacks(), 1);
+        });
+    }
+);
+
+test(
+    "Creator removal receipt never falsely confirms remote authorization revocation",
+    async () => {
+
+        await withFixture(async context => {
+
+            context.setFailure();
+
+            const operation =
+                await context.operation(
+                    "remove-channel",
+                    OTHER
+                );
+
+            const failed = await context.post(
+                "/admin/privacy",
+                operation
+            );
+
+            assert.equal(failed.status, 500);
+            assert.equal(context.messageCount(), 0);
+
+            await context.restart();
+
+            const resolved = await reconcileRequest(
+                context,
+                operation
+            );
+
+            assert.equal(resolved.status, 202);
+
+            assert.equal(
+                resolved.body.state,
+                "verification-required"
+            );
+
+            assert.equal(
+                resolved.body.remote,
+                "verification-required"
+            );
+
+            assert.equal(
+                resolved.body.deletedMessages,
+                2
+            );
+
+            assert.equal(context.callbacks(), 1);
+        });
+    }
+);
+
+test(
+    "Interrupted intent without receipt cannot be declared completed",
+    async () => {
+
+        await withFixture(async context => {
+
+            const operation =
+                await context.operation();
+
+            seedInterruptedIntent(
+                context,
+                operation
+            );
+
+            await context.restart();
+
+            const result = await reconcileRequest(
+                context,
+                operation
+            );
+
+            assert.equal(result.status, 409);
+
+            assert.equal(
+                result.body.error,
+                "NO_TRANSACTION_RECEIPT"
+            );
+
+            assert.equal(
+                result.body.state,
+                "started"
+            );
+
+            assert.equal(context.callbacks(), 0);
+            assert.equal(context.messageCount(), 2);
+
+            const duplicate = await context.post(
+                "/admin/privacy",
+                await context.operation()
+            );
+
+            assert.equal(duplicate.status, 409);
+            assert.equal(context.callbacks(), 0);
+        });
+    }
+);
+
+test(
+    "Receipt for a different subject is rejected without changing journal",
+    async () => {
+
+        await withFixture(async context => {
+
+            context.setFailure();
+
+            const operation =
+                await context.operation();
+
+            await context.post(
+                "/admin/privacy",
+                operation
+            );
+
+            // Deliberate corruption of isolated test evidence.
+            const db = new DatabaseSync(
+                context.database
+            );
+
+            try {
+
+                db.prepare(`
+                    UPDATE privacy_execution_receipts
+                    SET twitch_user_id = ?
+                    WHERE operation_id = ?
+                `).run(
+                    OTHER,
+                    operation.operationId
+                );
+
+            } finally {
+
+                db.close();
+            }
+
+            const result = await reconcileRequest(
+                context,
+                operation
+            );
+
+            assert.equal(result.status, 409);
+
+            assert.equal(
+                result.body.error,
+                "TRANSACTION_RECEIPT_MISMATCH"
+            );
+
+            const status = await context.post(
+                "/admin/privacy/status",
+                {
+                    operationId:
+                        operation.operationId
+                }
+            );
+
+            assert.equal(
+                status.body.state,
+                "uncertain"
+            );
+
+            assert.equal(context.callbacks(), 1);
+        });
+    }
+);
+
+test(
+    "Reconciliation cannot finalize an operation still executing",
+    async () => {
+
+        await withFixture(async context => {
+
+            const original =
+                context.options.applyPrivacyAction;
+
+            let release;
+            let entered;
+
+            const gate = new Promise(resolve => {
+                release = resolve;
+            });
+
+            const executionEntered =
+                new Promise(resolve => {
+                    entered = resolve;
+                });
+
+            context.options.applyPrivacyAction =
+                async (...args) => {
+
+                    const result =
+                        await original(...args);
+
+                    entered();
+
+                    await gate;
+
+                    return result;
+                };
+
+            await context.restart();
+
+            const operation =
+                await context.operation();
+
+            const executing = context.post(
+                "/admin/privacy",
+                operation
+            );
+
+            try {
+
+                await Promise.race([
+                    executionEntered,
+                    executing.then(() => {
+                        throw new Error(
+                            "Operation exited before reconciliation gate."
+                        );
+                    })
+                ]);
+
+                assert.ok(
+                    readActualReceipt(
+                        context,
+                        operation.operationId
+                    )
+                );
+
+                const premature =
+                    await reconcileRequest(
+                        context,
+                        operation
+                    );
+
+                assert.equal(premature.status, 409);
+
+                assert.equal(
+                    premature.body.error,
+                    "OPERATION_IN_PROGRESS"
+                );
+
+                assert.equal(context.callbacks(), 1);
+
+            } finally {
+
+                release();
+
+                const completed =
+                    await executing;
+
+                assert.equal(completed.status, 200);
+            }
+        });
+    }
+);
+
+test(
+    "Reconciliation requires authentication and explicit confirmation",
+    async () => {
+
+        await withFixture(async context => {
+
+            const operation =
+                await context.operation();
+
+            seedInterruptedIntent(
+                context,
+                operation
+            );
+
+            const body = {
+                operationId:
+                    operation.operationId,
+
+                confirmation:
+                    `reconcile ${operation.operationId}`
+            };
+
+            const denied = await context.post(
+                "/admin/privacy/reconcile",
+                body,
+                "invalid-secret"
+            );
+
+            assert.equal(denied.status, 401);
+
+            const invalid = await context.post(
+                "/admin/privacy/reconcile",
+                {
+                    ...body,
+                    confirmation: "wrong"
+                }
+            );
+
+            assert.equal(invalid.status, 400);
+
+            assert.equal(context.callbacks(), 0);
+            assert.equal(context.messageCount(), 2);
+        });
+    }
+);
+
+test(
+    "Receipt insertion failure rolls back actual deletion and privacy marker",
+    async () => {
+
+        await withFixture(async context => {
+
+            const first =
+                await context.operation();
+
+            const completed = await context.post(
+                "/admin/privacy",
+                first
+            );
+
+            assert.equal(completed.status, 200);
+            assert.equal(context.messageCount(), 1);
+
+            const db = new DatabaseSync(
+                context.database
+            );
+
+            try {
+
+                db.exec(`
+                    CREATE TRIGGER
+                        test_reject_privacy_receipt
+                    BEFORE INSERT
+                    ON privacy_execution_receipts
+                    BEGIN
+                        SELECT RAISE(
+                            ABORT,
+                            'Intentional test receipt failure'
+                        );
+                    END;
+                `);
+
+            } finally {
+
+                db.close();
+            }
+
+            const operation =
+                await context.operation(
+                    "erase-author",
+                    OTHER
+                );
+
+            const failed = await context.post(
+                "/admin/privacy",
+                operation
+            );
+
+            assert.equal(failed.status, 500);
+
+            assert.equal(
+                failed.body.state,
+                "uncertain"
+            );
+
+            assert.equal(context.messageCount(), 1);
+
+            assert.equal(
+                readActualReceipt(
+                    context,
+                    operation.operationId
+                ),
+                undefined
+            );
+
+            const reader = new DatabaseSync(
+                context.database,
+                { readOnly: true }
+            );
+
+            try {
+
+                const marker = reader.prepare(`
+                    SELECT 1
+                    FROM privacy_subjects
+                    WHERE mode = 'erase-author'
+                      AND twitch_user_id = ?
+                `).get(OTHER);
+
+                assert.equal(marker, undefined);
+
+                assert.deepEqual(
+                    reader.prepare(
+                        "PRAGMA integrity_check"
+                    ).all().map(row =>
+                        row.integrity_check
+                    ),
+                    ["ok"]
+                );
+
+            } finally {
+
+                reader.close();
+            }
+
+            const unresolved =
+                await reconcileRequest(
+                    context,
+                    operation
+                );
+
+            assert.equal(unresolved.status, 409);
+
+            assert.equal(
+                unresolved.body.error,
+                "NO_TRANSACTION_RECEIPT"
+            );
+
+            assert.equal(context.messageCount(), 1);
         });
     }
 );
