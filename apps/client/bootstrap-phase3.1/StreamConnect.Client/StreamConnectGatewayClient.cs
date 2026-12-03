@@ -108,6 +108,60 @@ namespace HKC.StreamConnect.Client
             }
         }
 
+        internal Task<StreamConnectCreatorStatus>
+            RequestCreatorStatusAsync(
+                string currentCode,
+                CancellationToken cancellationToken)
+        {
+            if (!CanRequestDevicePairing)
+            {
+                return Task.FromResult(
+                    StreamConnectCreatorStatus.Unknown(
+                        "Geraeteauthentifizierung noch nicht verfuegbar."
+                    )
+                );
+            }
+
+            string authBaseUrl = _config.DeviceAuthBaseUrl;
+            string gatewayUrl = _config.GatewayUrl;
+            string directory = _credentialDirectory;
+
+            return Task.Run(async () =>
+            {
+                try
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    var auth = new StreamConnectDeviceAuth(
+                        authBaseUrl,
+                        gatewayUrl,
+                        directory
+                    );
+
+                    return await auth.RequestCreatorStatusAsync(
+                        currentCode,
+                        cancellationToken
+                    ).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return StreamConnectCreatorStatus.Unknown(
+                        cancellationToken.IsCancellationRequested
+                            ? "Statusanfrage abgebrochen."
+                            : "Zeitlimit der Statusanfrage erreicht."
+                    );
+                }
+                catch
+                {
+                    // Do not expose response bodies, credentials
+                    // or pairing codes in logs or UI.
+                    return StreamConnectCreatorStatus.Unknown(
+                        "Live-Status konnte nicht abgerufen werden."
+                    );
+                }
+            });
+        }
+
         internal Task<StreamConnectPairingResult>
             RequestDevicePairingAsync(
                 CancellationToken cancellationToken)

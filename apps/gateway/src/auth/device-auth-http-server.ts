@@ -224,6 +224,15 @@ export async function startDeviceAuthHttpServer(
     const pairingDeviceLimiter = new KeyedRateLimiter(3);
     const globalPairingLimiter = new RateLimiter(120);
 
+    const pairingStatusIpLimiter =
+        new KeyedRateLimiter(60);
+
+    const pairingStatusDeviceLimiter =
+        new KeyedRateLimiter(6);
+
+    const globalPairingStatusLimiter =
+        new RateLimiter(600);
+
     const globalRegistrationLimiter = new RateLimiter(60);
     const globalTicketLimiter = new RateLimiter(600);
     const rateLimitRejections = {
@@ -241,7 +250,13 @@ export async function startDeviceAuthHttpServer(
         try {
             const path = request.url;
 
-            if (path === "/api/v1/devices/pairing") {
+            const isPairingStatus =
+                path === "/api/v1/devices/pairing?operation=status";
+
+            if (
+                path === "/api/v1/devices/pairing" ||
+                isPairingStatus
+            ) {
 
                 const pairing = options.devicePairing;
 
@@ -263,9 +278,19 @@ export async function startDeviceAuthHttpServer(
 
                 const clientIp = resolveClientIp(request);
 
+                const pairingRequestIpLimiter =
+                    isPairingStatus
+                        ? pairingStatusIpLimiter
+                        : pairingIpLimiter;
+
+                const pairingRequestGlobalLimiter =
+                    isPairingStatus
+                        ? globalPairingStatusLimiter
+                        : globalPairingLimiter;
+
                 if (
-                    !pairingIpLimiter.allow(clientIp) ||
-                    !globalPairingLimiter.allow()
+                    !pairingRequestIpLimiter.allow(clientIp) ||
+                    !pairingRequestGlobalLimiter.allow()
                 ) {
                     rateLimited(response);
                     return;
@@ -273,10 +298,26 @@ export async function startDeviceAuthHttpServer(
 
                 const body = await readBody(request);
 
+                const allowedKeys = isPairingStatus
+                    ? ["deviceId", "credential", "codeFingerprint"]
+                    : ["deviceId", "credential"];
+
+                const fingerprint = body.codeFingerprint;
+
                 if (
-                    Object.keys(body).length !== 2 ||
+                    Object.keys(body).some(
+                        key => !allowedKeys.includes(key)
+                    ) ||
                     typeof body.deviceId !== "string" ||
-                    typeof body.credential !== "string"
+                    typeof body.credential !== "string" ||
+                    (
+                        fingerprint !== undefined &&
+                        (
+                            !isPairingStatus ||
+                            typeof fingerprint !== "string" ||
+                            !/^[0-9a-f]{64}$/.test(fingerprint)
+                        )
+                    )
                 ) {
                     throw new RequestError(
                         400,
@@ -297,8 +338,29 @@ export async function startDeviceAuthHttpServer(
                     return;
                 }
 
-                if (!pairingDeviceLimiter.allow(identity.deviceId)) {
+                const pairingRequestDeviceLimiter =
+                    isPairingStatus
+                        ? pairingStatusDeviceLimiter
+                        : pairingDeviceLimiter;
+
+                if (!pairingRequestDeviceLimiter.allow(identity.deviceId)) {
                     rateLimited(response);
+                    return;
+                }
+
+                if (isPairingStatus) {
+
+                    respond(
+                        response,
+                        200,
+                        pairing.getStatus(
+                            identity.deviceId,
+                            typeof fingerprint === "string"
+                                ? fingerprint
+                                : undefined
+                        )
+                    );
+
                     return;
                 }
 
@@ -494,6 +556,8 @@ export async function startDeviceAuthHttpServer(
         deviceTicketLimiter.cleanup();
         pairingIpLimiter.cleanup();
         pairingDeviceLimiter.cleanup();
+        pairingStatusIpLimiter.cleanup();
+        pairingStatusDeviceLimiter.cleanup();
     }, 60_000);
 
     cleanupTimer.unref();

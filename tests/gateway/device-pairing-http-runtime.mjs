@@ -941,3 +941,424 @@ test(
         });
     }
 );
+
+import { createHash } from "node:crypto";
+
+const PAIRING_STATUS_PATH =
+    "/api/v1/devices/pairing?operation=status";
+
+function fingerprintOf(code) {
+    return createHash("sha256")
+        .update(code, "utf8")
+        .digest("hex");
+}
+
+function statusBody(device, code) {
+
+    return {
+        deviceId: device.deviceId,
+        credential: device.credential,
+
+        ...(code === undefined
+            ? {}
+            : {
+                codeFingerprint: fingerprintOf(code)
+            })
+    };
+}
+
+async function expectPairingStatus(
+    context,
+    device,
+    expected,
+    code
+) {
+    const response = await context.deviceRequest(
+        PAIRING_STATUS_PATH,
+        statusBody(device, code)
+    );
+
+    assert.equal(response.status, 200);
+
+    assert.equal(
+        response.headers.get("cache-control"),
+        "no-store"
+    );
+
+    const result = await response.json();
+
+    // Exact equality also excludes credentials,
+    // owner identities and other unexpected fields.
+    assert.deepEqual(result, expected);
+}
+
+test(
+    "Creator status follows registration, issue, claim, rename and unlink over HTTP",
+    async () => {
+        await withHttp(async context => {
+
+            const device = await context.register();
+
+            await expectPairingStatus(
+                context,
+                device,
+                {
+                    linked: false,
+                    name: null,
+                    codeActive: false
+                }
+            );
+
+            const issued = await context.issue(device);
+
+            await expectPairingStatus(
+                context,
+                device,
+                {
+                    linked: false,
+                    name: null,
+                    codeActive: true
+                },
+                issued.code
+            );
+
+            assert.equal(
+                (await context.claim(
+                    OWNER,
+                    issued.code,
+                    "Creator Test PC"
+                )).status,
+                201
+            );
+
+            await expectPairingStatus(
+                context,
+                device,
+                {
+                    linked: true,
+                    name: "Creator Test PC",
+                    codeActive: false
+                },
+                issued.code
+            );
+
+            assert.equal(
+                (await context.ownerRequest(
+                    "/api/owner/devices/rename",
+                    OWNER,
+                    {
+                        deviceId: device.deviceId,
+                        name: "Renamed Gaming PC"
+                    }
+                )).status,
+                200
+            );
+
+            await expectPairingStatus(
+                context,
+                device,
+                {
+                    linked: true,
+                    name: "Renamed Gaming PC",
+                    codeActive: false
+                }
+            );
+
+            assert.equal(
+                (await context.ownerRequest(
+                    "/api/owner/devices/unlink",
+                    OWNER,
+                    {
+                        deviceId: device.deviceId
+                    }
+                )).status,
+                200
+            );
+
+            await expectPairingStatus(
+                context,
+                device,
+                {
+                    linked: false,
+                    name: null,
+                    codeActive: false
+                },
+                issued.code
+            );
+
+            const ticket = await context.deviceRequest(
+                "/api/v1/hud/ticket",
+                statusBody(device)
+            );
+
+            assert.equal(ticket.status, 200);
+        });
+    }
+);
+
+test(
+    "Status detects replaced and expired pairing codes",
+    async () => {
+        await withHttp(async context => {
+
+            const device = await context.register();
+
+            const first = await context.issue(device);
+            const second = await context.issue(device);
+
+            await expectPairingStatus(
+                context,
+                device,
+                {
+                    linked: false,
+                    name: null,
+                    codeActive: false
+                },
+                first.code
+            );
+
+            await expectPairingStatus(
+                context,
+                device,
+                {
+                    linked: false,
+                    name: null,
+                    codeActive: true
+                },
+                second.code
+            );
+
+            context.advance(300_000);
+
+            await expectPairingStatus(
+                context,
+                device,
+                {
+                    linked: false,
+                    name: null,
+                    codeActive: false
+                },
+                second.code
+            );
+        });
+    }
+);
+
+test(
+    "Pairing status rejects invalid and cross-device credentials",
+    async () => {
+        await withHttp(async context => {
+
+            const first = await context.linkedDevice();
+            const second = await context.register();
+
+            const crossDevice =
+                await context.deviceRequest(
+                    PAIRING_STATUS_PATH,
+                    {
+                        deviceId: first.deviceId,
+                        credential: second.credential
+                    }
+                );
+
+            assert.equal(crossDevice.status, 401);
+
+            await expectPairingStatus(
+                context,
+                second,
+                {
+                    linked: false,
+                    name: null,
+                    codeActive: false
+                }
+            );
+
+            const issued = await context.issue(second);
+
+            await expectPairingStatus(
+                context,
+                first,
+                {
+                    linked: true,
+                    name: "Gaming-PC",
+                    codeActive: false
+                },
+                issued.code
+            );
+
+            assert.equal(
+                context.devices.revoke(first.deviceId),
+                true
+            );
+
+            const revoked =
+                await context.deviceRequest(
+                    PAIRING_STATUS_PATH,
+                    statusBody(first)
+                );
+
+            assert.equal(revoked.status, 401);
+        });
+    }
+);
+
+test(
+    "Pairing code fingerprints are scoped to their own device",
+    async () => {
+        await withHttp(async context => {
+
+            const first = await context.register();
+            const second = await context.register();
+
+            const issued = await context.issue(first);
+
+            await expectPairingStatus(
+                context,
+                second,
+                {
+                    linked: false,
+                    name: null,
+                    codeActive: false
+                },
+                issued.code
+            );
+
+            await expectPairingStatus(
+                context,
+                first,
+                {
+                    linked: false,
+                    name: null,
+                    codeActive: true
+                },
+                issued.code
+            );
+        });
+    }
+);
+
+test(
+    "Status polling does not exhaust pairing issuance limits",
+    async () => {
+        await withHttp(async context => {
+
+            const device = await context.register();
+
+            for (let index = 0; index < 6; index++) {
+
+                await expectPairingStatus(
+                    context,
+                    device,
+                    {
+                        linked: false,
+                        name: null,
+                        codeActive: false
+                    }
+                );
+            }
+
+            const limited = await context.deviceRequest(
+                PAIRING_STATUS_PATH,
+                statusBody(device)
+            );
+
+            assert.equal(limited.status, 429);
+            assert.equal(
+                limited.headers.get("retry-after"),
+                "60"
+            );
+
+            const issued = await context.issue(device);
+
+            assert.equal(
+                (await context.claim(
+                    OWNER,
+                    issued.code
+                )).status,
+                201
+            );
+        });
+    }
+);
+
+test(
+    "Pairing status validates methods and request bodies",
+    async () => {
+        await withHttp(async context => {
+
+            const device = await context.register();
+
+            const invalidMethod =
+                await context.deviceRequest(
+                    PAIRING_STATUS_PATH,
+                    undefined,
+                    "GET"
+                );
+
+            assert.equal(invalidMethod.status, 405);
+
+            const invalidFingerprint =
+                await context.deviceRequest(
+                    PAIRING_STATUS_PATH,
+                    {
+                        ...statusBody(device),
+                        codeFingerprint: "invalid"
+                    }
+                );
+
+            assert.equal(invalidFingerprint.status, 400);
+
+            const unexpectedField =
+                await context.deviceRequest(
+                    PAIRING_STATUS_PATH,
+                    {
+                        ...statusBody(device),
+                        ownerTwitchId: OWNER
+                    }
+                );
+
+            assert.equal(unexpectedField.status, 400);
+
+            const invalidIssuance =
+                await context.deviceRequest(
+                    "/api/v1/devices/pairing",
+                    {
+                        ...statusBody(device),
+                        codeFingerprint: "a".repeat(64)
+                    }
+                );
+
+            assert.equal(invalidIssuance.status, 400);
+
+            const wrongType =
+                await context.deviceRequest(
+                    PAIRING_STATUS_PATH,
+                    statusBody(device),
+                    "POST",
+                    { "Content-Type": "text/plain" }
+                );
+
+            assert.equal(wrongType.status, 415);
+        });
+    }
+);
+
+test(
+    "Pairing status is unavailable when pairing is disabled",
+    async () => {
+        await withHttp(async context => {
+
+            const device = await context.register();
+
+            const response = await context.deviceRequest(
+                PAIRING_STATUS_PATH,
+                statusBody(device)
+            );
+
+            assert.equal(response.status, 404);
+
+        }, {
+            enabled: false
+        });
+    }
+);

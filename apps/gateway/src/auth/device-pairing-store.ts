@@ -173,6 +173,56 @@ export class DevicePairingStore {
         this.cleanupTimer.unref();
     }
 
+    getStatus(
+        deviceId: string,
+        codeFingerprint?: string
+    ): {
+        linked: boolean;
+        name: string | null;
+        codeActive: boolean;
+    } {
+        this.ensureOpen();
+
+        if (!this.isValidDeviceId(deviceId)) {
+            throw new TypeError("Invalid device identity.");
+        }
+
+        if (
+            codeFingerprint !== undefined &&
+            !/^[0-9a-f]{64}$/.test(codeFingerprint)
+        ) {
+            throw new TypeError("Invalid code fingerprint.");
+        }
+
+        const link = this.db.prepare(`
+            SELECT device_name AS name
+            FROM hud_device_owner_links
+            WHERE device_id = ?
+        `).get(deviceId);
+
+        if (link) {
+            return {
+                linked: true,
+                name: String(link.name),
+                codeActive: false
+            };
+        }
+
+        const pending = codeFingerprint === undefined
+            ? undefined
+            : this.pending.get(codeFingerprint);
+
+        return {
+            linked: false,
+            name: null,
+            codeActive: Boolean(
+                pending &&
+                pending.deviceId === deviceId &&
+                pending.expiresAt > this.now()
+            )
+        };
+    }
+
     issue(
         deviceId: string,
         credential: string

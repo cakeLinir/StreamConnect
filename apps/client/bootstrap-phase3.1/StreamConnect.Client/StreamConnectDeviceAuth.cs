@@ -53,6 +53,46 @@ namespace HKC.StreamConnect.Client
         }
     }
 
+    internal sealed class StreamConnectCreatorStatus
+    {
+        internal readonly bool Known;
+        internal readonly bool Linked;
+        internal readonly string Name;
+        internal readonly bool CodeActive;
+        internal readonly string Message;
+        internal readonly bool Backoff;
+
+        internal StreamConnectCreatorStatus(
+            bool known,
+            bool linked,
+            string name,
+            bool codeActive,
+            string message,
+            bool backoff = false)
+        {
+            Known = known;
+            Linked = linked;
+            Name = name;
+            CodeActive = codeActive;
+            Message = message;
+            Backoff = backoff;
+        }
+
+        internal static StreamConnectCreatorStatus Unknown(
+            string message,
+            bool backoff = false)
+        {
+            return new StreamConnectCreatorStatus(
+                false,
+                false,
+                null,
+                false,
+                message,
+                backoff
+            );
+        }
+    }
+
     internal sealed class StreamConnectDeviceAuth
     {
         private readonly Uri _baseUri;
@@ -417,6 +457,174 @@ namespace HKC.StreamConnect.Client
                             "Kopplungscode erstellt.",
                             code,
                             expiresAt
+                        );
+                    }
+                }
+            }
+        }
+
+        internal async Task<StreamConnectCreatorStatus>
+            RequestCreatorStatusAsync(
+                string currentCode,
+                CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            // Status requests must never register or replace
+            // an existing device identity.
+            var credential = _store.Load();
+
+            if (credential == null)
+            {
+                return StreamConnectCreatorStatus.Unknown(
+                    "Geraet noch nicht registriert."
+                );
+            }
+
+            StreamConnectCredentialStore.Validate(credential);
+
+            var body = new JObject
+            {
+                ["deviceId"] = credential.DeviceId,
+                ["credential"] = credential.Credential
+            };
+
+            if (!string.IsNullOrEmpty(currentCode))
+            {
+                using (var sha =
+                    System.Security.Cryptography.SHA256.Create())
+                {
+                    byte[] digest = sha.ComputeHash(
+                        Encoding.UTF8.GetBytes(currentCode)
+                    );
+
+                    body["codeFingerprint"] =
+                        BitConverter.ToString(digest)
+                            .Replace("-", "")
+                            .ToLowerInvariant();
+                }
+            }
+
+            using (var handler = new HttpClientHandler())
+            {
+                handler.AllowAutoRedirect = false;
+                handler.UseCookies = false;
+
+                if (_baseUri.IsLoopback)
+                    handler.UseProxy = false;
+
+                using (var http = new HttpClient(handler))
+                {
+                    http.Timeout = TimeSpan.FromSeconds(10);
+                    http.MaxResponseContentBufferSize = 16384;
+
+                    using (var content = new StringContent(
+                        body.ToString(Formatting.None),
+                        Encoding.UTF8,
+                        "application/json"))
+                    using (var response = await http.PostAsync(
+                        new Uri(
+                            _baseUri,
+                            "/api/v1/devices/pairing?operation=status"
+                        ),
+                        content,
+                        cancellationToken
+                    ).ConfigureAwait(false))
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+
+                        int status = (int)response.StatusCode;
+
+                        if (status != 200)
+                        {
+                            switch (status)
+                            {
+                                case 401:
+                                    return StreamConnectCreatorStatus.Unknown(
+                                        "Geraeteauthentifizierung abgelehnt.",
+                                        true
+                                    );
+
+                                case 404:
+                                case 405:
+                                    return StreamConnectCreatorStatus.Unknown(
+                                        "Live-Status auf diesem Gateway noch nicht verfuegbar.",
+                                        true
+                                    );
+
+                                case 429:
+                                    return StreamConnectCreatorStatus.Unknown(
+                                        "Zu viele Statusanfragen. Bitte spaeter erneut versuchen.",
+                                        true
+                                    );
+
+                                default:
+                                    return StreamConnectCreatorStatus.Unknown(
+                                        "Gateway hat den Status nicht bestaetigt."
+                                    );
+                            }
+                        }
+
+                        string json = await response.Content
+                            .ReadAsStringAsync()
+                            .ConfigureAwait(false);
+
+                        cancellationToken.ThrowIfCancellationRequested();
+
+                        JObject result = JObject.Parse(json);
+
+                        JToken linkedToken = result["linked"];
+                        JToken nameToken = result["name"];
+                        JToken activeToken = result["codeActive"];
+
+                        if (
+                            linkedToken == null ||
+                            linkedToken.Type != JTokenType.Boolean ||
+                            activeToken == null ||
+                            activeToken.Type != JTokenType.Boolean ||
+                            nameToken == null
+                        )
+                        {
+                            return StreamConnectCreatorStatus.Unknown(
+                                "Ungueltige Statusantwort."
+                            );
+                        }
+
+                        bool linked = linkedToken.Value<bool>();
+                        bool active = activeToken.Value<bool>();
+
+                        string name =
+                            nameToken.Type == JTokenType.String
+                                ? nameToken.Value<string>()
+                                : null;
+
+                        if (
+                            (linked && (
+                                string.IsNullOrWhiteSpace(name) ||
+                                name.Length > 40 ||
+                                active
+                            )) ||
+                            (!linked &&
+                                nameToken.Type != JTokenType.Null) ||
+                            (active &&
+                                string.IsNullOrEmpty(currentCode))
+                        )
+                        {
+                            return StreamConnectCreatorStatus.Unknown(
+                                "Widerspruechliche Statusantwort."
+                            );
+                        }
+
+                        return new StreamConnectCreatorStatus(
+                            true,
+                            linked,
+                            name,
+                            active,
+                            linked
+                                ? "Erfolgreich gekoppelt"
+                                : active
+                                    ? "Kopplung ausstehend"
+                                    : "Nicht gekoppelt"
                         );
                     }
                 }

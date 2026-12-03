@@ -19,6 +19,20 @@ namespace HKC.StreamConnect.Client
 
         private const int CreatorTabIndex = 4;
 
+        private Task<StreamConnectCreatorStatus>
+            _creatorStatusTask;
+
+        private CancellationTokenSource
+            _creatorStatusCancellation;
+
+        private StreamConnectCreatorStatus
+            _creatorStatus;
+
+        private bool _discardCreatorStatus;
+
+        private float _nextCreatorPollAt;
+        private float _nextCreatorRequestAllowedAt;
+
         private Task<StreamConnectPairingResult>
             _pairingTask;
 
@@ -90,6 +104,7 @@ namespace HKC.StreamConnect.Client
         private void Update()
         {
             UpdatePairingRequest();
+            UpdateCreatorStatus();
 
             if (Input.GetKeyDown(KeyCode.F8) &&
                 !_textControlFocused)
@@ -135,6 +150,7 @@ namespace HKC.StreamConnect.Client
         private void OnDestroy()
         {
             DiscardPairingView();
+            DisposeCreatorStatusTask();
 
             var task = _pairingTask;
             var cancellation = _pairingCancellation;
@@ -1017,6 +1033,7 @@ namespace HKC.StreamConnect.Client
 
         private void DiscardPairingView()
         {
+            DiscardCreatorStatus();
             _discardPairingResult = true;
 
             _pairingResult = null;
@@ -1029,12 +1046,227 @@ namespace HKC.StreamConnect.Client
                 _pairingCancellation.Cancel();
         }
 
+        private bool CreatorViewActive
+        {
+            get
+            {
+                return _open &&
+                    _tab == CreatorTabIndex &&
+                    _pendingReset == ResetTarget.None;
+            }
+        }
+
+        private bool CreatorLinked
+        {
+            get
+            {
+                return _creatorStatus != null &&
+                    _creatorStatus.Known &&
+                    _creatorStatus.Linked;
+            }
+        }
+
+        private bool CanRefreshCreatorStatus()
+        {
+            return CreatorViewActive &&
+                _gateway != null &&
+                _gateway.CanRequestDevicePairing &&
+                !string.IsNullOrEmpty(_gateway.DeviceReference) &&
+                _creatorStatusTask == null &&
+                _pairingTask == null &&
+                Time.realtimeSinceStartup >=
+                    _nextCreatorRequestAllowedAt;
+        }
+
+        private void BeginCreatorStatusRequest()
+        {
+            if (!CanRefreshCreatorStatus())
+                return;
+
+            _discardCreatorStatus = false;
+
+            float now = Time.realtimeSinceStartup;
+
+            // Limit both manual and automatic requests.
+            // Twelve seconds between starts leaves headroom
+            // under the six-requests-per-minute device limit.
+            _nextCreatorRequestAllowedAt = now + 12f;
+            _nextCreatorPollAt = now + 15f;
+
+            string currentCode =
+                _pairingResult != null &&
+                _pairingResult.HasCode
+                    ? _pairingResult.Code
+                    : null;
+
+            _creatorStatusCancellation =
+                new CancellationTokenSource();
+
+            _creatorStatusTask =
+                _gateway.RequestCreatorStatusAsync(
+                    currentCode,
+                    _creatorStatusCancellation.Token
+                );
+        }
+
+        private void UpdateCreatorStatus()
+        {
+            if (
+                _creatorStatusTask != null &&
+                _creatorStatusTask.IsCompleted
+            )
+            {
+                StreamConnectCreatorStatus result;
+
+                try
+                {
+                    result = _creatorStatusTask
+                        .GetAwaiter()
+                        .GetResult();
+                }
+                catch
+                {
+                    result = StreamConnectCreatorStatus.Unknown(
+                        "Live-Status konnte nicht abgerufen werden."
+                    );
+                }
+                finally
+                {
+                    _creatorStatusTask = null;
+
+                    if (_creatorStatusCancellation != null)
+                    {
+                        _creatorStatusCancellation.Dispose();
+                        _creatorStatusCancellation = null;
+                    }
+                }
+
+                if (result.Backoff)
+                {
+                    float retryAt =
+                        Time.realtimeSinceStartup + 65f;
+
+                    _nextCreatorRequestAllowedAt = retryAt;
+                    _nextCreatorPollAt = retryAt;
+                }
+
+                if (
+                    !_discardCreatorStatus &&
+                    CreatorViewActive &&
+                    _gateway != null
+                )
+                {
+                    _creatorStatus = result;
+
+                    if (result.Known && result.Linked)
+                    {
+                        _pairingResult = null;
+                        _pairingCopied = false;
+                        _pairingStatus =
+                            "Creator-Kopplung bestaetigt.";
+                    }
+                    else if (
+                        result.Known &&
+                        _pairingResult != null &&
+                        !result.CodeActive
+                    )
+                    {
+                        _pairingResult = null;
+                        _pairingCopied = false;
+                        _pairingStatus =
+                            "Kopplungscode nicht mehr gueltig.";
+                    }
+
+                    // Unknown status is not equivalent to
+                    // an unlinked or invalidated device.
+                }
+            }
+
+            if (
+                CreatorViewActive &&
+                Time.realtimeSinceStartup >=
+                    _nextCreatorPollAt
+            )
+            {
+                BeginCreatorStatusRequest();
+            }
+        }
+
+        private void DiscardCreatorStatus()
+        {
+            _discardCreatorStatus = true;
+            _creatorStatus = null;
+
+            // Preserve rate-limit timing across menu reopen.
+            _nextCreatorPollAt =
+                _nextCreatorRequestAllowedAt;
+
+            if (_creatorStatusCancellation != null)
+                _creatorStatusCancellation.Cancel();
+        }
+
+        private void DisposeCreatorStatusTask()
+        {
+            var task = _creatorStatusTask;
+            var cancellation =
+                _creatorStatusCancellation;
+
+            _creatorStatusTask = null;
+            _creatorStatusCancellation = null;
+
+            if (task != null && cancellation != null)
+            {
+                _ = task.ContinueWith(
+                    completed =>
+                    {
+                        if (completed.IsFaulted)
+                            _ = completed.Exception;
+
+                        cancellation.Dispose();
+                    },
+                    TaskScheduler.Default
+                );
+            }
+            else if (cancellation != null)
+            {
+                cancellation.Dispose();
+            }
+        }
+
+        private string GetCreatorLiveStatusText()
+        {
+            if (_creatorStatus == null)
+            {
+                return _creatorStatusTask != null
+                    ? "Creator-Status wird geprueft ..."
+                    : "Creator-Status noch nicht bestaetigt.";
+            }
+
+            if (!_creatorStatus.Known)
+            {
+                return "Status unbekannt: " +
+                    _creatorStatus.Message;
+            }
+
+            string result = _creatorStatus.Linked
+                ? "Erfolgreich gekoppelt\nGeraet: " +
+                    _creatorStatus.Name
+                : _creatorStatus.Message;
+
+            if (_creatorStatusTask != null)
+                result += "\nStatus wird aktualisiert ...";
+
+            return result;
+        }
+
         private void BeginPairingRequest()
         {
             if (
                 !_open ||
                 _tab != CreatorTabIndex ||
                 _pairingTask != null ||
+                _creatorStatusTask != null ||
+                CreatorLinked ||
                 _gateway == null ||
                 !_gateway.CanRequestDevicePairing
             )
@@ -1045,6 +1277,7 @@ namespace HKC.StreamConnect.Client
             _pairingResult = null;
             _pairingCopied = false;
             _discardPairingResult = false;
+            _creatorStatus = null;
 
             _pairingStatus =
                 "Kopplungscode wird angefordert ...";
@@ -1104,6 +1337,11 @@ namespace HKC.StreamConnect.Client
                         result.HasCode
                             ? result
                             : null;
+
+                    // Refresh as soon as the existing request
+                    // interval permits it.
+                    _nextCreatorPollAt =
+                        _nextCreatorRequestAllowedAt;
                 }
             }
 
@@ -1226,6 +1464,20 @@ namespace HKC.StreamConnect.Client
 
             string status = GetPairingStatusText();
 
+            string liveStatus =
+                GetCreatorLiveStatusText();
+
+            var liveStyle = new GUIStyle(wrapped);
+            liveStyle.richText = false;
+
+            float liveStatusHeight = Mathf.Max(
+                48f,
+                liveStyle.CalcHeight(
+                    new GUIContent(liveStatus),
+                    width
+                )
+            );
+
             float introductionHeight = Mathf.Max(
                 48f,
                 wrapped.CalcHeight(
@@ -1259,7 +1511,8 @@ namespace HKC.StreamConnect.Client
             );
 
             float contentHeight =
-                230f +
+                290f +
+                liveStatusHeight +
                 introductionHeight +
                 statusHeight +
                 warningHeight +
@@ -1297,6 +1550,41 @@ namespace HKC.StreamConnect.Client
                     8f,
                     y,
                     width,
+                    liveStatusHeight
+                ),
+                liveStatus,
+                liveStyle
+            );
+
+            y += liveStatusHeight + 8f;
+
+            bool refreshPreviousEnabled = GUI.enabled;
+
+            try
+            {
+                GUI.enabled =
+                    refreshPreviousEnabled &&
+                    CanRefreshCreatorStatus();
+
+                if (GUI.Button(
+                    new Rect(8f, y, width, 34f),
+                    "Creator-Status aktualisieren"))
+                {
+                    BeginCreatorStatusRequest();
+                }
+            }
+            finally
+            {
+                GUI.enabled = refreshPreviousEnabled;
+            }
+
+            y += 44f;
+
+            GUI.Label(
+                new Rect(
+                    8f,
+                    y,
+                    width,
                     statusHeight
                 ),
                 status,
@@ -1312,6 +1600,8 @@ namespace HKC.StreamConnect.Client
                 GUI.enabled =
                     previousEnabled &&
                     _pairingTask == null &&
+                    _creatorStatusTask == null &&
+                    !CreatorLinked &&
                     _gateway != null &&
                     _gateway.CanRequestDevicePairing;
 
@@ -1326,6 +1616,7 @@ namespace HKC.StreamConnect.Client
 
                 GUI.enabled =
                     previousEnabled &&
+                    !CreatorLinked &&
                     _pairingResult != null &&
                     _pairingResult.HasCode;
 
