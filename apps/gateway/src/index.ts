@@ -166,8 +166,11 @@ function ownerHttpConfig(): {
 
 async function main(): Promise<void> {
 
-    const betaAllowedDeviceIds =
-        readBetaAllowedDeviceIds();
+    const betaSeed = readBetaAllowedDeviceIds();
+
+    let betaAllowedDeviceIds:
+        Pick<ReadonlySet<string>, "has" | "size"> | undefined =
+            betaSeed;
 
     if (betaAllowedDeviceIds !== undefined) {
 
@@ -177,10 +180,7 @@ async function main(): Promise<void> {
             );
         }
 
-        console.log(
-            "[Gateway] Beta access restriction enabled. Approved devices:",
-            betaAllowedDeviceIds.size
-        );
+        // Effective admission count is logged after database initialization.
     }
     let devices: DeviceStore | undefined;
     let devicePairing: DevicePairingStore | undefined;
@@ -354,6 +354,17 @@ async function main(): Promise<void> {
             }
 
             devices = new DeviceStore(databasePath);
+
+            if (betaSeed !== undefined) {
+
+                betaAllowedDeviceIds =
+                    devices.initializeBetaAdmission(betaSeed);
+
+                console.log(
+                    "[Gateway] Dynamic beta access enabled. Approved devices:",
+                    betaAllowedDeviceIds.size
+                );
+            }
 
             if (pairingRequested) {
                 devicePairing = new DevicePairingStore(

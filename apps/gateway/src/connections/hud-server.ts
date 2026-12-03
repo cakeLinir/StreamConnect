@@ -49,7 +49,7 @@ import {
 } from "../filters/hud-filter-store.js";
 
 export interface HudServerOptions {
-    betaAllowedDeviceIds?: ReadonlySet<string>;
+    betaAllowedDeviceIds?: Pick<ReadonlySet<string>, "has">;
     resourcePolicy?: Readonly<HudResourcePolicy>;
     ticketStore: HudTicketStore;
     deviceStore?: DeviceStore;

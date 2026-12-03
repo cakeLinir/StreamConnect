@@ -12,7 +12,7 @@ export class HudAccessPolicy {
         private readonly devices?: DeviceStore,
         private readonly authorizations?: ChannelAuthorizationStore,
         private readonly registry?: ChannelRegistryStore,
-        private readonly betaAllowedDeviceIds?: ReadonlySet<string>
+        private readonly betaAllowedDeviceIds?: Pick<ReadonlySet<string>, "has">
     ) {}
 
     isIdentityActive(identity: HudTicketIdentity): boolean {

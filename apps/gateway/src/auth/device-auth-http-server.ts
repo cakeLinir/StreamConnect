@@ -14,7 +14,7 @@ const MAX_BODY_BYTES = 4096;
 const RATE_WINDOW_MS = 60_000;
 
 export interface DeviceAuthHttpOptions {
-    betaAllowedDeviceIds?: ReadonlySet<string>;
+    betaAllowedDeviceIds?: Pick<ReadonlySet<string>, "has">;
     deviceStore: DeviceStore;
     devicePairing?: DevicePairingStore;
     ticketStore: HudTicketStore;

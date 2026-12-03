@@ -82,6 +82,284 @@ export class DeviceStore {
         `);
     }
 
+    initializeBetaAdmission(
+        seed: ReadonlySet<string>
+    ): Pick<ReadonlySet<string>, "has" | "size"> {
+
+        this.db.exec("PRAGMA foreign_keys = ON");
+        this.db.exec("BEGIN IMMEDIATE");
+
+        try {
+
+            this.db.exec(`
+                CREATE TABLE IF NOT EXISTS hud_beta_state (
+                    singleton INTEGER PRIMARY KEY
+                        CHECK (singleton = 1),
+                    initialized_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS hud_beta_admissions (
+                    device_id TEXT PRIMARY KEY
+                        REFERENCES hud_devices(device_id)
+                        ON DELETE CASCADE,
+                    approved_at INTEGER NOT NULL
+                );
+            `);
+
+            const initialized = this.db.prepare(`
+                SELECT singleton
+                FROM hud_beta_state
+                WHERE singleton = 1
+            `).get();
+
+            if (!initialized) {
+
+                const existing = this.db.prepare(`
+                    SELECT COUNT(*) AS total
+                    FROM hud_beta_admissions
+                `).get();
+
+                if (Number(existing?.total) !== 0) {
+                    throw new Error(
+                        "Unexpected uninitialized beta admission state."
+                    );
+                }
+
+                if (seed.size > 100) {
+                    throw new Error(
+                        "Too many initial beta devices."
+                    );
+                }
+
+                const insert = this.db.prepare(`
+                    INSERT INTO hud_beta_admissions (
+                        device_id,
+                        approved_at
+                    )
+                    VALUES (?, ?)
+                `);
+
+                for (const id of seed) {
+
+                    if (!this.isActive(id)) {
+                        throw new Error(
+                            "Initial beta device is not active."
+                        );
+                    }
+
+                    insert.run(id, this.now());
+                }
+
+                this.db.prepare(`
+                    INSERT INTO hud_beta_state (
+                        singleton,
+                        initialized_at
+                    )
+                    VALUES (1, ?)
+                `).run(this.now());
+            }
+
+            // Existing admissions must never be reseeded
+            // from the original environment configuration.
+
+            this.db.exec("COMMIT");
+
+        } catch (error) {
+
+            this.db.exec("ROLLBACK");
+            throw error;
+        }
+
+        return this.openBetaAdmission();
+    }
+
+    openBetaAdmission():
+        Pick<ReadonlySet<string>, "has" | "size"> {
+
+        const initialized = this.db.prepare(`
+            SELECT singleton
+            FROM hud_beta_state
+            WHERE singleton = 1
+        `).get();
+
+        if (!initialized) {
+            throw new Error(
+                "Beta admission is not initialized."
+            );
+        }
+
+        const db = this.db;
+        const now = this.now;
+
+        const lookup = db.prepare(`
+            SELECT 1 AS admitted
+            FROM hud_beta_admissions AS a
+            INNER JOIN hud_devices AS d
+                ON d.device_id = a.device_id
+            WHERE a.device_id = ?
+                AND d.revoked_at IS NULL
+                AND d.expires_at > ?
+        `);
+
+        const count = db.prepare(`
+            SELECT COUNT(*) AS total
+            FROM hud_beta_admissions AS a
+            INNER JOIN hud_devices AS d
+                ON d.device_id = a.device_id
+            WHERE d.revoked_at IS NULL
+                AND d.expires_at > ?
+        `);
+
+        return {
+
+            has(deviceId: string): boolean {
+
+                try {
+
+                    return lookup.get(
+                        deviceId,
+                        now()
+                    ) !== undefined;
+
+                } catch {
+
+                    // Database failures must never grant access.
+                    return false;
+                }
+            },
+
+            get size(): number {
+
+                return Number(
+                    count.get(now())?.total ?? 0
+                );
+            }
+        };
+    }
+
+    listBetaDevices() {
+
+        this.openBetaAdmission();
+
+        return this.db.prepare(`
+            SELECT
+                substr(d.device_id, -12) AS reference,
+                CASE
+                    WHEN a.device_id IS NULL THEN 0
+                    ELSE 1
+                END AS approved,
+                d.created_at AS registeredAt,
+                d.last_seen_at AS lastSeenAt,
+                d.expires_at AS expiresAt,
+                a.approved_at AS approvedAt
+            FROM hud_devices AS d
+            LEFT JOIN hud_beta_admissions AS a
+                ON a.device_id = d.device_id
+            WHERE d.revoked_at IS NULL
+                AND d.expires_at > ?
+            ORDER BY
+                approved DESC,
+                d.last_seen_at DESC
+        `).all(this.now());
+    }
+
+    setBetaAdmission(
+        reference: string,
+        approved: boolean
+    ) {
+
+        if (!/^[0-9a-f]{12}$/.test(reference)) {
+            throw new Error(
+                "Invalid device reference."
+            );
+        }
+
+        this.db.exec("BEGIN IMMEDIATE");
+
+        try {
+
+            const admission = this.openBetaAdmission();
+
+            const matches = this.db.prepare(`
+                SELECT device_id AS deviceId
+                FROM hud_devices
+                WHERE substr(device_id, -12) = ?
+            `).all(reference);
+
+            if (
+                matches.length !== 1 ||
+                typeof matches[0].deviceId !== "string"
+            ) {
+                throw new Error(
+                    "Device reference missing or ambiguous."
+                );
+            }
+
+            const deviceId = matches[0].deviceId;
+
+            let changed = false;
+
+            if (approved) {
+
+                if (!this.isActive(deviceId)) {
+                    throw new Error(
+                        "Cannot approve inactive device."
+                    );
+                }
+
+                if (!admission.has(deviceId)) {
+
+                    if (admission.size >= 100) {
+                        throw new Error(
+                            "Beta admission capacity reached."
+                        );
+                    }
+
+                    const result = this.db.prepare(`
+                        INSERT INTO hud_beta_admissions (
+                            device_id,
+                            approved_at
+                        )
+                        VALUES (?, ?)
+                        ON CONFLICT(device_id) DO NOTHING
+                    `).run(deviceId, this.now());
+
+                    changed = Number(result.changes) === 1;
+                }
+
+            } else {
+
+                const result = this.db.prepare(`
+                    DELETE FROM hud_beta_admissions
+                    WHERE device_id = ?
+                `).run(deviceId);
+
+                changed = Number(result.changes) === 1;
+            }
+
+            const effective = admission.has(deviceId);
+
+            if (effective !== approved) {
+                throw new Error(
+                    "Beta admission update verification failed."
+                );
+            }
+
+            this.db.exec("COMMIT");
+
+            return {
+                reference,
+                approved: effective,
+                changed
+            };
+
+        } catch (error) {
+
+            this.db.exec("ROLLBACK");
+            throw error;
+        }
+    }
+
     register(): RegisteredDevice {
         const deviceId = `device:${randomUUID()}`;
 
