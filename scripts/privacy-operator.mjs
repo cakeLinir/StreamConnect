@@ -1,10 +1,5 @@
-import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline/promises";
 import { stdin, stdout } from "node:process";
-
-import {
-    previewPrivacyAction
-} from "./privacy-preview.mjs";
 
 const ACTIONS = new Set([
     "erase-author",
@@ -36,11 +31,7 @@ function getSecret() {
     return secret;
 }
 
-async function request(
-    path,
-    body,
-    secret
-) {
+async function request(path, body, secret) {
 
     const response = await fetch(
         baseUrl + path,
@@ -61,11 +52,9 @@ async function request(
         }
     );
 
-    const result = await response.json();
-
     return {
         status: response.status,
-        result
+        result: await response.json()
     };
 }
 
@@ -73,8 +62,6 @@ function printResult(response, operationId) {
 
     const result = response.result;
 
-    // Print selected fields only.
-    // Never print raw server response bodies.
     console.log(JSON.stringify({
         operationId,
         httpStatus: response.status,
@@ -128,15 +115,16 @@ async function main() {
     }
 
     if (
-        args.length !== 3 ||
-        !ACTIONS.has(args[1])
+        args.length !== 2 ||
+        !ACTIONS.has(args[0]) ||
+        !/^[1-9][0-9]{0,31}$/.test(args[1])
     ) {
         throw new Error(
-            "Usage: privacy-operator.mjs DATABASE ACTION TWITCH_USER_ID or status OPERATION_ID"
+            "Usage: privacy-operator.mjs ACTION TWITCH_USER_ID or status OPERATION_ID"
         );
     }
 
-    const [database, action, subject] = args;
+    const [action, subject] = args;
 
     if (!stdin.isTTY || !stdout.isTTY) {
         throw new Error(
@@ -144,32 +132,62 @@ async function main() {
         );
     }
 
-    const preview = previewPrivacyAction(
-        database,
-        action,
-        subject
+    const secret = getSecret();
+
+    // The operator cannot select a different database.
+    // Preview and execution use the same live Gateway.
+    const response = await request(
+        "/admin/privacy/preview",
+        {
+            action,
+            twitchUserId: subject
+        },
+        secret
     );
 
-    console.log(
-        JSON.stringify(preview, null, 2)
-    );
+    const result = response.result;
 
     if (
+        response.status !== 200 ||
+        !validOperationId(result.operationId) ||
+        !Number.isSafeInteger(result.expiresAt) ||
+        result.expiresAt <= Date.now() ||
+        result.preview?.mode !== "READ_ONLY_PREVIEW" ||
+        result.preview?.action !== action ||
+        result.preview?.twitchUserId !== subject
+    ) {
+        throw new Error(
+            "Authoritative server preview unavailable."
+        );
+    }
+
+    const operationId = result.operationId;
+    const preview = result.preview;
+
+    if (
+        !preview.availableTables ||
+        Object.keys(preview.availableTables).length === 0 ||
         Object.values(
             preview.availableTables
         ).some(value => value !== true)
     ) {
         throw new Error(
-            "Required production stores are missing."
+            "Required privacy stores unavailable."
         );
     }
 
-    const secret = getSecret();
+    console.log(
+        JSON.stringify(preview, null, 2)
+    );
 
-    const operationId = randomUUID();
+    console.log(
+        "\nServer-issued operation ID: " + operationId
+    );
 
-    const confirmation =
-        `${action} ${subject} ${operationId}`;
+    console.log(
+        "Preview expires: " +
+        new Date(result.expiresAt).toISOString()
+    );
 
     console.log(
         "\nIrreversible local privacy operation."
@@ -180,12 +198,15 @@ async function main() {
     );
 
     console.log(
-        "Preview counts can change before execution."
+        "New messages may arrive after the preview."
     );
 
     console.log(
-        "Logs, backups and remote data require separate verification."
+        "Logs, backups and remote authorization require separate verification."
     );
+
+    const confirmation =
+        `${action} ${subject} ${operationId}`;
 
     console.log(
         "\nType the following complete confirmation:"
@@ -220,13 +241,24 @@ async function main() {
         return;
     }
 
+    if (Date.now() >= result.expiresAt) {
+
+        console.error(
+            "Preview expired. No deletion request sent."
+        );
+
+        process.exitCode = 1;
+
+        return;
+    }
+
     console.log(
         "Operation ID: " + operationId
     );
 
     try {
 
-        const response = await request(
+        const executed = await request(
             "/admin/privacy",
             {
                 action,
@@ -238,14 +270,14 @@ async function main() {
         );
 
         printResult(
-            response,
+            executed,
             operationId
         );
 
         if (
-            response.status === 200 &&
-            response.result.operationId === operationId &&
-            response.result.state === "completed"
+            executed.status === 200 &&
+            executed.result.operationId === operationId &&
+            executed.result.state === "completed"
         ) {
 
             console.log(
@@ -256,9 +288,10 @@ async function main() {
         }
 
         if (
-            response.status === 202 &&
-            response.result.operationId === operationId &&
-            response.result.state === "verification-required"
+            executed.status === 202 &&
+            executed.result.operationId === operationId &&
+            executed.result.state ===
+                "verification-required"
         ) {
 
             console.log(

@@ -450,6 +450,26 @@ async function main(): Promise<void> {
 
         const adminSecret = process.env.GATEWAY_LOCAL_ADMIN_SECRET;
         if (adminSecret) {
+
+            // The same reviewed operator preview module is
+            // used by both the standalone inspection CLI
+            // and the live Gateway.
+            const previewModule = await import(
+                new URL(
+                    "../../../scripts/privacy-preview.mjs",
+                    import.meta.url
+                ).href
+            );
+
+            if (
+                typeof previewModule.previewPrivacyAction !==
+                    "function"
+            ) {
+                throw new Error(
+                    "Privacy preview module unavailable."
+                );
+            }
+
             const adminPortRaw = process.env.GATEWAY_LOCAL_ADMIN_PORT ?? "3005";
             if (!/^\d+$/.test(adminPortRaw)) throw new Error("Invalid local admin port.");
             localAdmin = await startLocalAdminServer({
@@ -463,6 +483,43 @@ async function main(): Promise<void> {
                             process.env.GATEWAY_PRIVACY_JOURNAL_PATH
                     }
                     : {}),
+                privacyPreview(action, twitchUserId) {
+
+                    const preview =
+                        previewModule.previewPrivacyAction(
+                            databasePath,
+                            action,
+                            twitchUserId
+                        );
+
+                    const requiredTables = [
+                        "hud_message_deliveries",
+                        "twitch_channel_registry",
+                        "owner_sessions",
+                        "hud_channel_authorizations",
+                        "hud_excluded_users",
+                        "hud_device_owner_links",
+                        "hud_devices",
+                        "hud_beta_admissions"
+                    ];
+
+                    if (
+                        preview.mode !== "READ_ONLY_PREVIEW" ||
+                        preview.action !== action ||
+                        preview.twitchUserId !== twitchUserId ||
+                        requiredTables.some(
+                            table =>
+                                preview.availableTables?.[table] !== true
+                        )
+                    ) {
+                        throw new Error(
+                            "Required production privacy stores unavailable."
+                        );
+                    }
+
+                    return preview;
+                },
+
                 async applyPrivacyAction(action, twitchUserId) {
                     const deletedMessages = messages.applyPrivacyAction(action, twitchUserId);
                     if (action === "remove-channel") {

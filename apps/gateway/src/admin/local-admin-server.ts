@@ -1,8 +1,9 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { timingSafeEqual } from "node:crypto";
+import { timingSafeEqual, randomUUID } from "node:crypto";
 import {
     PrivacyJournal,
-    isOperationId
+    isOperationId,
+    type OperatorPrivacyAction
 } from "./privacy-journal.js";
 import type { AddressInfo } from "node:net";
 import type { HudTicketStore } from "../auth/hud-ticket-store.js";
@@ -14,6 +15,11 @@ export interface LocalAdminOptions {
     secret: string;
     port: number;
     privacyJournalPath?: string;
+
+    privacyPreview?: (
+        action: OperatorPrivacyAction,
+        twitchUserId: string
+    ) => object;
     applyPrivacyAction?: (
         action: "erase-author" | "opt-out-author" | "remove-channel",
         twitchUserId: string
@@ -53,14 +59,15 @@ export async function startLocalAdminServer(options: LocalAdminOptions) {
         process.env.NODE_ENV === "production";
 
     if (
-        production &&
+        (production || options.privacyJournalPath) &&
         (
             !options.privacyJournalPath ||
-            !options.applyPrivacyAction
+            !options.applyPrivacyAction ||
+            !options.privacyPreview
         )
     ) {
         throw new Error(
-            "Production admin requires a privacy journal and executor."
+            "Guarded admin requires a privacy journal, preview and executor."
         );
     }
 
@@ -72,6 +79,26 @@ export async function startLocalAdminServer(options: LocalAdminOptions) {
 
         : undefined;
 
+    const previewTtlMs = 300_000;
+
+    const maxPendingPreviews = 64;
+
+    const pendingPreviews = new Map<string, {
+        action: OperatorPrivacyAction;
+        subject: string;
+        expiresAt: number;
+    }>();
+
+    function cleanExpiredPreviews(): void {
+        const now = Date.now();
+
+        for (const [id, preview] of pendingPreviews) {
+            if (preview.expiresAt <= now) {
+                pendingPreviews.delete(id);
+            }
+        }
+    }
+
     const secret = Buffer.from(options.secret, "utf8");
     const server = createServer(async (req, res) => {
         if (!authorized(req, secret)) {
@@ -81,7 +108,8 @@ export async function startLocalAdminServer(options: LocalAdminOptions) {
         const allowedPaths = journal
             ? [
                 "/admin/privacy",
-                "/admin/privacy/status"
+                "/admin/privacy/status",
+                "/admin/privacy/preview"
             ]
             : [
                 "/admin/grant",
@@ -97,6 +125,21 @@ export async function startLocalAdminServer(options: LocalAdminOptions) {
             reply(res, 404, { error: "Not found" });
             return;
         }
+        if (journal) {
+            const contentType = req.headers["content-type"];
+
+            if (
+                typeof contentType !== "string" ||
+                contentType.split(";")[0].trim().toLowerCase() !==
+                    "application/json"
+            ) {
+                reply(res, 415, {
+                    error: "JSON content required"
+                });
+                return;
+            }
+        }
+
         try {
             let size = 0;
             const chunks: Buffer[] = [];
@@ -115,6 +158,79 @@ export async function startLocalAdminServer(options: LocalAdminOptions) {
                 return;
             }
             const body = data as Record<string, unknown>;
+
+            if (
+                journal &&
+                req.url === "/admin/privacy/preview"
+            ) {
+
+                const action = body.action;
+                const subject = body.twitchUserId;
+
+                if (
+                    Object.keys(body).length !== 2 ||
+                    (
+                        action !== "erase-author" &&
+                        action !== "opt-out-author" &&
+                        action !== "remove-channel"
+                    ) ||
+                    typeof subject !== "string" ||
+                    !/^[1-9][0-9]{0,31}$/.test(subject)
+                ) {
+                    reply(res, 400, {
+                        error: "Invalid privacy preview request"
+                    });
+                    return;
+                }
+
+                if (!options.privacyPreview) {
+                    reply(res, 503, {
+                        error: "Privacy preview unavailable"
+                    });
+                    return;
+                }
+
+                cleanExpiredPreviews();
+
+                if (
+                    pendingPreviews.size >=
+                    maxPendingPreviews
+                ) {
+                    res.setHeader("Retry-After", "300");
+
+                    reply(res, 429, {
+                        error: "Too many pending previews"
+                    });
+
+                    return;
+                }
+
+                // The provider is bound to the Gateway's
+                // actual database, not a CLI-supplied path.
+                const preview = options.privacyPreview(
+                    action,
+                    subject
+                );
+
+                const operationId = randomUUID();
+
+                const expiresAt =
+                    Date.now() + previewTtlMs;
+
+                pendingPreviews.set(operationId, {
+                    action,
+                    subject,
+                    expiresAt
+                });
+
+                reply(res, 200, {
+                    operationId,
+                    expiresAt,
+                    preview
+                });
+
+                return;
+            }
 
             if (
                 journal &&
@@ -180,6 +296,28 @@ export async function startLocalAdminServer(options: LocalAdminOptions) {
                     });
                     return;
                 }
+
+                cleanExpiredPreviews();
+
+                const preview =
+                    pendingPreviews.get(operationId);
+
+                if (
+                    !preview ||
+                    preview.action !== action ||
+                    preview.subject !== subject
+                ) {
+                    reply(res, 409, {
+                        error: "PREVIEW_REQUIRED_OR_EXPIRED",
+                        operationId
+                    });
+
+                    return;
+                }
+
+                // Consume before executing or awaiting.
+                // Concurrent requests cannot reuse it.
+                pendingPreviews.delete(operationId);
 
                 const result = await journal.execute(
                     operationId,
@@ -277,6 +415,7 @@ export async function startLocalAdminServer(options: LocalAdminOptions) {
                     }
 
                     try {
+                        pendingPreviews.clear();
                         journal?.close();
                         resolve();
                     } catch (closeError) {

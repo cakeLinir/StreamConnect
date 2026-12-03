@@ -14,6 +14,10 @@ import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 
 import {
+    previewPrivacyAction
+} from "../../scripts/privacy-preview.mjs";
+
+import {
     startLocalAdminServer
 } from "../../apps/gateway/dist/admin/local-admin-server.js";
 
@@ -151,6 +155,15 @@ async function withFixture(run) {
 
             privacyJournalPath: journal,
 
+            privacyPreview(action, subject) {
+
+                return previewPrivacyAction(
+                    database,
+                    action,
+                    subject
+                );
+            },
+
             async applyPrivacyAction(
                 action,
                 subject
@@ -227,30 +240,54 @@ async function withFixture(run) {
             secret = SECRET
         ) {
 
-            const response = await fetch(
-                `http://127.0.0.1:${admin.port}${path}`,
-                {
-                    method: "POST",
+            try {
 
-                    headers: {
-                        "Authorization":
-                            "Bearer " + secret,
+                // These integration tests intentionally
+                // restart the HTTP listener on the same port.
+                // Do not reuse sockets across requests.
 
-                        "Content-Type":
-                            "application/json"
-                    },
+                const response = await fetch(
+                    `http://127.0.0.1:${admin.port}${path}`,
+                    {
+                        method: "POST",
 
-                    body: JSON.stringify(body),
+                        headers: {
+                            "Authorization":
+                                "Bearer " + secret,
 
-                    signal:
-                        AbortSignal.timeout(10000)
-                }
-            );
+                            "Content-Type":
+                                "application/json",
 
-            return {
-                status: response.status,
-                body: await response.json()
-            };
+                            "Connection":
+                                "close"
+                        },
+
+                        body: JSON.stringify(body),
+
+                        signal:
+                            AbortSignal.timeout(10000)
+                    }
+                );
+
+                return {
+                    status: response.status,
+                    body: await response.json()
+                };
+
+            } catch (error) {
+
+                // Report the failing route without exposing
+                // request bodies, secrets or credentials.
+                const code =
+                    error?.cause?.code ??
+                    error?.code ??
+                    "UNKNOWN";
+
+                throw new Error(
+                    `Privacy HTTP transport failed: POST ${path}; port=${admin.port}; code=${code}`,
+                    { cause: error }
+                );
+            }
         }
 
         async function restart() {
@@ -262,11 +299,42 @@ async function withFixture(run) {
             await start();
         }
 
-        function operation(
+        async function operation(
             action = "erase-author",
-            subject = SUBJECT,
-            operationId = randomUUID()
+            subject = SUBJECT
         ) {
+
+            const issued = await post(
+                "/admin/privacy/preview",
+                {
+                    action,
+                    twitchUserId: subject
+                }
+            );
+
+            assert.equal(issued.status, 200);
+
+            const operationId =
+                issued.body.operationId;
+
+            assert.match(
+                operationId,
+                /^[0-9a-f-]{36}$/
+            );
+
+            assert.ok(
+                issued.body.expiresAt > Date.now()
+            );
+
+            assert.equal(
+                issued.body.preview.action,
+                action
+            );
+
+            assert.equal(
+                issued.body.preview.twitchUserId,
+                subject
+            );
 
             return {
 
@@ -342,7 +410,7 @@ test(
         await withFixture(async context => {
 
             const operation =
-                context.operation();
+                await context.operation();
 
             const unauthorized =
                 await context.post(
@@ -441,7 +509,7 @@ test(
         await withFixture(async context => {
 
             const operation =
-                context.operation();
+                await context.operation();
 
             const result =
                 await context.post(
@@ -531,7 +599,7 @@ test(
         await withFixture(async context => {
 
             const operation =
-                context.operation(
+                await context.operation(
                     "remove-channel",
                     OTHER
                 );
@@ -581,7 +649,7 @@ test(
             const another =
                 await context.post(
                     "/admin/privacy",
-                    context.operation(
+                    await context.operation(
                         "remove-channel",
                         OTHER
                     )
@@ -609,7 +677,7 @@ test(
             context.setFailure();
 
             const operation =
-                context.operation();
+                await context.operation();
 
             const result =
                 await context.post(
@@ -653,7 +721,7 @@ test(
             const another =
                 await context.post(
                     "/admin/privacy",
-                    context.operation()
+                    await context.operation()
                 );
 
             assert.equal(
@@ -723,7 +791,7 @@ test(
         await withFixture(async context => {
 
             const operation =
-                context.operation();
+                await context.operation();
 
             const audit = new DatabaseSync(
                 context.journal
@@ -771,7 +839,7 @@ test(
             const result =
                 await context.post(
                     "/admin/privacy",
-                    context.operation()
+                    await context.operation()
                 );
 
             assert.equal(
@@ -787,6 +855,302 @@ test(
             assert.equal(
                 context.messageCount(),
                 2
+            );
+        });
+    }
+);
+
+test(
+    "Authoritative preview reports actual database counts without mutation",
+    async () => {
+
+        await withFixture(async context => {
+
+            const denied = await context.post(
+                "/admin/privacy/preview",
+                {
+                    action: "erase-author",
+                    twitchUserId: SUBJECT
+                },
+                "invalid-secret"
+            );
+
+            assert.equal(denied.status, 401);
+
+            const invalid = await context.post(
+                "/admin/privacy/preview",
+                {
+                    action: "erase-author",
+                    twitchUserId: SUBJECT,
+                    database: "another.sqlite"
+                }
+            );
+
+            assert.equal(invalid.status, 400);
+
+            const preview = await context.post(
+                "/admin/privacy/preview",
+                {
+                    action: "erase-author",
+                    twitchUserId: SUBJECT
+                }
+            );
+
+            assert.equal(preview.status, 200);
+
+            assert.equal(
+                preview.body.preview.affected.messages,
+                1
+            );
+
+            assert.equal(
+                preview.body.preview.mode,
+                "READ_ONLY_PREVIEW"
+            );
+
+            assert.equal(
+                preview.body.preview.scope.credentialsIncluded,
+                false
+            );
+
+            assert.equal(
+                context.messageCount(),
+                2
+            );
+
+            assert.equal(
+                context.callbacks(),
+                0
+            );
+
+            const audit = new DatabaseSync(
+                context.journal,
+                { readOnly: true }
+            );
+
+            try {
+
+                assert.equal(
+                    audit.prepare(`
+                        SELECT COUNT(*) AS total
+                        FROM privacy_operations
+                    `).get().total,
+                    0
+                );
+
+            } finally {
+
+                audit.close();
+            }
+        });
+    }
+);
+
+test(
+    "Syntactically confirmed request without server-issued preview is rejected",
+    async () => {
+
+        await withFixture(async context => {
+
+            const operationId = randomUUID();
+
+            const result = await context.post(
+                "/admin/privacy",
+                {
+                    action: "erase-author",
+                    twitchUserId: SUBJECT,
+                    operationId,
+                    confirmation:
+                        `erase-author ${SUBJECT} ${operationId}`
+                }
+            );
+
+            assert.equal(result.status, 409);
+
+            assert.equal(
+                result.body.error,
+                "PREVIEW_REQUIRED_OR_EXPIRED"
+            );
+
+            assert.equal(context.callbacks(), 0);
+
+            assert.equal(
+                context.messageCount(),
+                2
+            );
+        });
+    }
+);
+
+test(
+    "A valid preview cannot authorize another subject or action",
+    async () => {
+
+        await withFixture(async context => {
+
+            const operation =
+                await context.operation();
+
+            const foreignSubject =
+                await context.post(
+                    "/admin/privacy",
+                    {
+                        ...operation,
+                        twitchUserId: OTHER,
+                        confirmation:
+                            `${operation.action} ${OTHER} ${operation.operationId}`
+                    }
+                );
+
+            assert.equal(
+                foreignSubject.status,
+                409
+            );
+
+            const foreignAction =
+                await context.post(
+                    "/admin/privacy",
+                    {
+                        ...operation,
+                        action: "opt-out-author",
+                        confirmation:
+                            `opt-out-author ${SUBJECT} ${operation.operationId}`
+                    }
+                );
+
+            assert.equal(
+                foreignAction.status,
+                409
+            );
+
+            assert.equal(context.callbacks(), 0);
+
+            assert.equal(
+                context.messageCount(),
+                2
+            );
+
+            const accepted = await context.post(
+                "/admin/privacy",
+                operation
+            );
+
+            assert.equal(accepted.status, 200);
+
+            assert.equal(context.callbacks(), 1);
+
+            assert.equal(
+                context.messageCount(),
+                1
+            );
+        });
+    }
+);
+
+test(
+    "A pending preview becomes invalid after actual admin restart",
+    async () => {
+
+        await withFixture(async context => {
+
+            const operation =
+                await context.operation();
+
+            await context.restart();
+
+            const rejected = await context.post(
+                "/admin/privacy",
+                operation
+            );
+
+            assert.equal(rejected.status, 409);
+
+            assert.equal(
+                rejected.body.error,
+                "PREVIEW_REQUIRED_OR_EXPIRED"
+            );
+
+            assert.equal(context.callbacks(), 0);
+
+            assert.equal(
+                context.messageCount(),
+                2
+            );
+
+            const fresh =
+                await context.operation();
+
+            const accepted = await context.post(
+                "/admin/privacy",
+                fresh
+            );
+
+            assert.equal(accepted.status, 200);
+
+            assert.equal(context.callbacks(), 1);
+
+            assert.equal(
+                context.messageCount(),
+                1
+            );
+        });
+    }
+);
+
+test(
+    "Concurrent execution requests cannot consume the same preview twice",
+    async () => {
+
+        await withFixture(async context => {
+
+            const operation =
+                await context.operation();
+
+            const responses = await Promise.all([
+                context.post(
+                    "/admin/privacy",
+                    operation
+                ),
+                context.post(
+                    "/admin/privacy",
+                    operation
+                )
+            ]);
+
+            assert.deepEqual(
+                responses.map(r => r.status)
+                    .sort((a, b) => a - b),
+                [200, 409]
+            );
+
+            assert.equal(context.callbacks(), 1);
+
+            assert.equal(
+                context.messageCount(),
+                1
+            );
+        });
+    }
+);
+
+test(
+    "Guarded admin cannot start without an authoritative preview provider",
+    async () => {
+
+        await withFixture(async context => {
+
+            await assert.rejects(() =>
+                startLocalAdminServer({
+                    ...context.options,
+                    port: context.options.port,
+                    privacyPreview: undefined
+                }),
+                /requires a privacy journal, preview and executor/
+            );
+
+            assert.equal(
+                context.callbacks(),
+                0
             );
         });
     }
