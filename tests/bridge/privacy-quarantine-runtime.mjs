@@ -1,0 +1,696 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+    randomBytes,
+    randomUUID,
+    createDecipheriv
+} from "node:crypto";
+
+import {
+    mkdtemp,
+    readFile,
+    rm
+} from "node:fs/promises";
+
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import {
+    TwitchTokenStore
+} from "../../apps/bridge/dist/auth/token-store.js";
+
+import {
+    TwitchTokenLifecycle
+} from "../../apps/bridge/dist/auth/twitch-token-lifecycle.js";
+
+import {
+    TwitchOAuthClient
+} from "../../apps/bridge/dist/auth/twitch-oauth-client.js";
+
+import {
+    TwitchOAuthService
+} from "../../apps/bridge/dist/auth/twitch-oauth-service.js";
+
+import {
+    OAuthStateStore
+} from "../../apps/bridge/dist/auth/oauth-state-store.js";
+
+import {
+    EventSubSubscriptionManager
+} from "../../apps/bridge/dist/twitch/eventsub-subscription-manager.js";
+
+const SCOPES = ["user:read:chat"];
+
+function grant(streamerId, twitchUserId) {
+
+    return {
+        streamerId,
+        twitchUserId,
+        twitchLogin: streamerId,
+        authorizationId: randomUUID(),
+
+        accessToken:
+            "synthetic-access-" + randomUUID(),
+
+        refreshToken:
+            "synthetic-refresh-" + randomUUID(),
+
+        scopes: [...SCOPES],
+
+        expiresAt:
+            new Date(Date.now() + 3600000).toISOString(),
+
+        updatedAt:
+            new Date().toISOString()
+    };
+}
+
+async function fixture(t) {
+
+    const directory = await mkdtemp(
+        join(tmpdir(), "hkc-privacy-quarantine-")
+    );
+
+    const path = join(directory, "tokens.enc");
+
+    const key = randomBytes(32).toString("hex");
+
+    const first = grant("first", "10001");
+    const second = grant("second", "10002");
+
+    let tokens;
+    let lifecycle;
+    let manager;
+
+    let externalRequests = 0;
+
+    // These are synthetic credentials. No actual
+    // external Twitch request is permitted.
+    const oauth = new TwitchOAuthClient({
+
+        clientId: "isolated-quarantine-test",
+
+        clientSecret: "synthetic-test-secret",
+
+        redirectUri:
+            "http://127.0.0.1:3003/bridge/auth/twitch/callback",
+
+        scopes: SCOPES,
+
+        fetchImpl: async (url, request) => {
+
+            externalRequests++;
+
+            if (
+                url === "https://id.twitch.tv/oauth2/validate" &&
+                request.headers.Authorization ===
+                    `OAuth ${second.accessToken}`
+            ) {
+
+                return Response.json({
+
+                    client_id:
+                        "isolated-quarantine-test",
+
+                    user_id: second.twitchUserId,
+
+                    login: second.twitchLogin,
+
+                    scopes: SCOPES,
+
+                    expires_in: 3600
+                });
+            }
+
+            throw new Error(
+                "Unexpected external OAuth request in fixture."
+            );
+        }
+    });
+
+    async function open() {
+
+        tokens = new TwitchTokenStore(path, key);
+
+        await tokens.load();
+
+        lifecycle = new TwitchTokenLifecycle({
+
+            tokens,
+
+            oauth,
+
+            clientId:
+                "isolated-quarantine-test",
+
+            requiredScopes: SCOPES
+        });
+
+        manager = new EventSubSubscriptionManager({
+
+            tokens,
+
+            oauth,
+
+            lifecycle,
+
+            clientId:
+                "isolated-quarantine-test",
+
+            fetchImpl: async () => {
+                throw new Error(
+                    "Unexpected EventSub HTTP request."
+                );
+            }
+        });
+    }
+
+    async function close() {
+
+        await manager?.close();
+        await lifecycle?.close();
+        await tokens?.close();
+
+        manager = undefined;
+        lifecycle = undefined;
+        tokens = undefined;
+    }
+
+    t.after(async () => {
+
+        try {
+            await close();
+        } finally {
+            await rm(directory, {
+                recursive: true,
+                force: true
+            });
+        }
+    });
+
+    await open();
+
+    await tokens.save(first);
+    await tokens.save(second);
+
+    async function inspectEncryptedDatabase() {
+
+        const raw = await readFile(path, "utf8");
+
+        assert.ok(!raw.includes(first.accessToken));
+        assert.ok(!raw.includes(first.refreshToken));
+
+        assert.ok(!raw.includes(second.accessToken));
+        assert.ok(!raw.includes(second.refreshToken));
+
+        const encrypted = JSON.parse(raw);
+
+        assert.equal(encrypted.version, 1);
+
+        const decipher = createDecipheriv(
+
+            "aes-256-gcm",
+
+            Buffer.from(key, "hex"),
+
+            Buffer.from(encrypted.iv, "base64")
+        );
+
+        decipher.setAuthTag(
+            Buffer.from(encrypted.authTag, "base64")
+        );
+
+        const plaintext = Buffer.concat([
+
+            decipher.update(
+                Buffer.from(encrypted.ciphertext, "base64")
+            ),
+
+            decipher.final()
+        ]);
+
+        try {
+            return JSON.parse(
+                plaintext.toString("utf8")
+            );
+        } finally {
+            plaintext.fill(0);
+        }
+    }
+
+    return {
+
+        first,
+        second,
+
+        oauth,
+
+        get tokens() {
+            return tokens;
+        },
+
+        get lifecycle() {
+            return lifecycle;
+        },
+
+        get manager() {
+            return manager;
+        },
+
+        requests() {
+            return externalRequests;
+        },
+
+        inspectEncryptedDatabase,
+
+        async restart() {
+            await close();
+            await open();
+        }
+    };
+}
+
+test(
+    "Encrypted quarantine atomically removes a grant from active records and survives restart",
+    async t => {
+
+        const f = await fixture(t);
+
+        const before =
+            await f.inspectEncryptedDatabase();
+
+        assert.equal(before.version, 1);
+        assert.equal(before.records.length, 2);
+
+        assert.equal(
+            await f.tokens.quarantine(f.first),
+            true
+        );
+
+        assert.equal(
+            f.tokens.get(f.first.streamerId),
+            null
+        );
+
+        assert.deepEqual(
+            f.tokens.listStreamerIds(),
+            [f.second.streamerId]
+        );
+
+        const metadata =
+            f.tokens.getPendingRevocation(
+                f.first.twitchUserId
+            );
+
+        assert.equal(
+            metadata.authorizationId,
+            f.first.authorizationId
+        );
+
+        assert.ok(
+            !Object.hasOwn(metadata, "accessToken")
+        );
+
+        assert.ok(
+            !Object.hasOwn(metadata, "refreshToken")
+        );
+
+        const stored =
+            await f.inspectEncryptedDatabase();
+
+        assert.equal(stored.version, 2);
+
+        assert.deepEqual(
+            stored.records,
+            [f.second]
+        );
+
+        assert.equal(
+            stored.pendingRevocations.length,
+            1
+        );
+
+        assert.deepEqual(
+            stored.pendingRevocations[0].record,
+            f.first
+        );
+
+        await f.restart();
+
+        assert.equal(
+            f.tokens.get(f.first.streamerId),
+            null
+        );
+
+        assert.deepEqual(
+            f.tokens.getPendingRevocation(
+                f.first.twitchUserId
+            ),
+            metadata
+        );
+
+        assert.deepEqual(
+            f.tokens.readQuarantinedGrant(
+                f.first.twitchUserId,
+                f.first.authorizationId
+            ),
+            f.first
+        );
+
+        assert.equal(
+            f.tokens.readQuarantinedGrant(
+                f.first.twitchUserId,
+                randomUUID()
+            ),
+            null
+        );
+
+        assert.deepEqual(
+            f.tokens.get(f.second.streamerId),
+            f.second
+        );
+    }
+);
+
+test(
+    "Quarantined grant cannot be refreshed or returned by the real subscription manager",
+    async t => {
+
+        const f = await fixture(t);
+
+        await f.tokens.quarantine(f.first);
+
+        await f.restart();
+
+        assert.equal(
+            f.lifecycle.isAuthorized(f.first),
+            false
+        );
+
+        await assert.rejects(
+            f.lifecycle.getToken(f.first.streamerId),
+            /No Twitch chat authorization/
+        );
+
+        assert.deepEqual(
+            f.manager.getChatStatus(
+                f.first.twitchUserId,
+                true
+            ),
+            {
+                authorized: false,
+                eventSubConnected: false
+            }
+        );
+
+        assert.equal(
+            f.manager.getAccountIdentity(
+                f.first.streamerId
+            ),
+            null
+        );
+
+        assert.deepEqual(
+            f.manager.getAuthorizedTwitchUserIds(),
+            [f.second.twitchUserId]
+        );
+
+        await f.lifecycle.maintain();
+
+        assert.equal(f.requests(), 1);
+
+        assert.equal(
+            f.lifecycle.isAuthorized(f.second),
+            true
+        );
+
+        assert.equal(
+            f.tokens.hasPendingRevocation(
+                f.first.twitchUserId
+            ),
+            true
+        );
+    }
+);
+
+test(
+    "Stale grant cannot quarantine a newer authorization",
+    async t => {
+
+        const f = await fixture(t);
+
+        const replacement = grant(
+            f.first.streamerId,
+            f.first.twitchUserId
+        );
+
+        await f.tokens.save(replacement);
+
+        assert.equal(
+            await f.tokens.quarantine(f.first),
+            false
+        );
+
+        assert.deepEqual(
+            f.tokens.get(f.first.streamerId),
+            replacement
+        );
+
+        assert.equal(
+            f.tokens.getPendingRevocation(
+                f.first.twitchUserId
+            ),
+            null
+        );
+
+        assert.equal(
+            await f.tokens.quarantine(replacement),
+            true
+        );
+
+        await f.restart();
+
+        assert.deepEqual(
+            f.tokens.readQuarantinedGrant(
+                replacement.twitchUserId,
+                replacement.authorizationId
+            ),
+            replacement
+        );
+    }
+);
+
+test(
+    "Refresh replacement cannot overwrite quarantined credentials",
+    async t => {
+
+        const f = await fixture(t);
+
+        const refreshed = {
+
+            ...f.first,
+
+            accessToken:
+                "synthetic-rotated-access",
+
+            refreshToken:
+                "synthetic-rotated-refresh",
+
+            updatedAt:
+                new Date().toISOString()
+        };
+
+        // Both actual store mutations are submitted to
+        // the real serialized encrypted write queue.
+        const quarantined =
+            f.tokens.quarantine(f.first);
+
+        const replacement =
+            f.tokens.replace(f.first, refreshed);
+
+        const results = await Promise.all([
+            quarantined,
+            replacement
+        ]);
+
+        assert.deepEqual(
+            results,
+            [true, false]
+        );
+
+        assert.equal(
+            await f.tokens.delete(
+                f.first.streamerId
+            ),
+            false
+        );
+
+        await f.restart();
+
+        assert.deepEqual(
+            f.tokens.readQuarantinedGrant(
+                f.first.twitchUserId,
+                f.first.authorizationId
+            ),
+            f.first
+        );
+    }
+);
+
+test(
+    "Normal writes cannot replace a quarantined subject and preserve its encrypted record",
+    async t => {
+
+        const f = await fixture(t);
+
+        await f.tokens.quarantine(f.first);
+
+        await assert.rejects(
+
+            f.tokens.save(
+                grant(
+                    "different-streamer",
+                    f.first.twitchUserId
+                )
+            ),
+
+            /Pending Twitch revocation/
+        );
+
+        await assert.rejects(
+
+            f.tokens.save(
+                grant(
+                    f.first.streamerId,
+                    "10003"
+                )
+            ),
+
+            /Pending Twitch revocation/
+        );
+
+        const updatedSecond = {
+
+            ...f.second,
+
+            accessToken:
+                "updated-unrelated-access",
+
+            refreshToken:
+                "updated-unrelated-refresh"
+        };
+
+        await f.tokens.save(updatedSecond);
+
+        await f.restart();
+
+        assert.deepEqual(
+            f.tokens.get(f.second.streamerId),
+            updatedSecond
+        );
+
+        assert.deepEqual(
+            f.tokens.readQuarantinedGrant(
+                f.first.twitchUserId,
+                f.first.authorizationId
+            ),
+            f.first
+        );
+    }
+);
+
+test(
+    "OAuth service rejects new and outstanding authorizations for quarantined subjects",
+    async t => {
+
+        const f = await fixture(t);
+
+        const service = new TwitchOAuthService({
+
+            states: new OAuthStateStore(),
+
+            oauth: f.oauth,
+
+            tokens: f.tokens,
+
+            redirectUri:
+                "http://127.0.0.1:3003/bridge/auth/twitch/callback",
+
+            requiredScopes: SCOPES
+        });
+
+        const url = new URL(
+            service.createAuthorizationForTwitchUser(
+                f.first.twitchUserId
+            )
+        );
+
+        const state =
+            url.searchParams.get("state");
+
+        assert.ok(state);
+
+        await f.tokens.quarantine(f.first);
+
+        assert.throws(
+
+            () => service.createAuthorizationForTwitchUser(
+                f.first.twitchUserId
+            ),
+
+            /Pending Twitch revocation/
+        );
+
+        await assert.rejects(
+
+            service.completeAuthorization(
+                state,
+                "synthetic-test-code"
+            ),
+
+            /Pending Twitch revocation/
+        );
+
+        // No OAuth exchange or validation was attempted
+        // for either rejected authorization request.
+        assert.equal(f.requests(), 0);
+
+        assert.doesNotThrow(
+            () => service.createAuthorizationForTwitchUser(
+                f.second.twitchUserId
+            )
+        );
+    }
+);
+
+test(
+    "Legacy unidentified grant cannot be quarantined under an ambiguous authorization ID",
+    async t => {
+
+        const f = await fixture(t);
+
+        const legacy = { ...f.first };
+
+        delete legacy.authorizationId;
+
+        await f.tokens.save(legacy);
+
+        await assert.rejects(
+            f.tokens.quarantine(legacy),
+            /Identified Twitch authorization required/
+        );
+
+        assert.deepEqual(
+            f.tokens.get(legacy.streamerId),
+            legacy
+        );
+
+        assert.equal(
+            f.tokens.getPendingRevocation(
+                legacy.twitchUserId
+            ),
+            null
+        );
+    }
+);

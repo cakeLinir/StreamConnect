@@ -79,6 +79,16 @@ export class TwitchOAuthService {
             throw new Error("Verified Twitch user ID is required.");
         }
 
+        if (
+            this.options.tokens.hasPendingRevocation(
+                twitchUserId
+            )
+        ) {
+            throw new Error(
+                "Pending Twitch revocation blocks new authorization."
+            );
+        }
+
         const existingStreamerId =
             this.options.tokens.listStreamerIds().find(
                 streamerId =>
@@ -161,6 +171,17 @@ export class TwitchOAuthService {
         ) {
             throw new Error(
                 "Authorization code is required."
+            );
+        }
+
+        if (
+            typeof pending.expectedTwitchUserId === "string" &&
+            this.options.tokens.hasPendingRevocation(
+                pending.expectedTwitchUserId
+            )
+        ) {
+            throw new Error(
+                "Pending Twitch revocation blocks OAuth completion."
             );
         }
 

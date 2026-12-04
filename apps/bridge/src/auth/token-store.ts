@@ -34,9 +34,22 @@ interface EncryptedFile {
     ciphertext: string;
 }
 
+interface QuarantinedGrant {
+    record: TwitchTokenRecord;
+    quarantinedAt: string;
+}
+
+export interface PendingRevocationMetadata {
+    streamerId: string;
+    twitchUserId: string;
+    authorizationId: string;
+    quarantinedAt: string;
+}
+
 interface TokenDatabase {
-    version: 1;
+    version: 1 | 2;
     records: TwitchTokenRecord[];
+    pendingRevocations?: QuarantinedGrant[];
 }
 
 function decodeKey(value: string): Buffer {
@@ -173,6 +186,9 @@ export class TwitchTokenStore {
     private records =
         new Map<string, TwitchTokenRecord>();
 
+    private pendingRevocations =
+        new Map<string, QuarantinedGrant>();
+
     private loaded = false;
     private loading: Promise<void> | null = null;
 
@@ -236,6 +252,7 @@ export class TwitchTokenStore {
             );
 
             this.records.clear();
+            this.pendingRevocations.clear();
             throw error;
         } finally {
             this.loading = null;
@@ -343,8 +360,16 @@ export class TwitchTokenStore {
             database as Record<string, unknown>;
 
         if (
-            parsed.version !== 1 ||
-            !Array.isArray(parsed.records)
+            (parsed.version !== 1 && parsed.version !== 2) ||
+            !Array.isArray(parsed.records) ||
+            (
+                parsed.version === 1 &&
+                parsed.pendingRevocations !== undefined
+            ) ||
+            (
+                parsed.version === 2 &&
+                !Array.isArray(parsed.pendingRevocations)
+            )
         ) {
             throw new Error(
                 "Invalid token database."
@@ -385,7 +410,60 @@ export class TwitchTokenStore {
             );
         }
 
+        const quarantined =
+            new Map<string, QuarantinedGrant>();
+
+        const pending = parsed.version === 2
+            ? parsed.pendingRevocations as unknown[]
+            : [];
+
+        const streamerIds = new Set(loaded.keys());
+
+        for (const value of pending) {
+
+            if (
+                typeof value !== "object" ||
+                value === null ||
+                Array.isArray(value)
+            ) {
+                throw new Error(
+                    "Invalid quarantined Twitch authorization."
+                );
+            }
+
+            const item =
+                value as Record<string, unknown>;
+
+            validateRecord(item.record);
+
+            const record = item.record;
+
+            if (
+                !record.authorizationId ||
+                !/^[1-9][0-9]{0,31}$/.test(record.twitchUserId) ||
+                typeof item.quarantinedAt !== "string" ||
+                !Number.isFinite(
+                    Date.parse(item.quarantinedAt)
+                ) ||
+                twitchUserIds.has(record.twitchUserId) ||
+                streamerIds.has(record.streamerId)
+            ) {
+                throw new Error(
+                    "Invalid or duplicate quarantined Twitch authorization."
+                );
+            }
+
+            quarantined.set(record.twitchUserId, {
+                record: cloneRecord(record),
+                quarantinedAt: item.quarantinedAt
+            });
+
+            twitchUserIds.add(record.twitchUserId);
+            streamerIds.add(record.streamerId);
+        }
+
         this.records = loaded;
+        this.pendingRevocations = quarantined;
     }
 
     private requireLoaded(): void {
@@ -413,6 +491,120 @@ export class TwitchTokenStore {
         this.requireLoaded();
 
         return [...this.records.keys()];
+    }
+
+    hasPendingRevocation(twitchUserId: string): boolean {
+        this.requireLoaded();
+
+        return this.pendingRevocations.has(twitchUserId);
+    }
+
+    getPendingRevocation(
+        twitchUserId: string
+    ): PendingRevocationMetadata | null {
+
+        this.requireLoaded();
+
+        const pending =
+            this.pendingRevocations.get(twitchUserId);
+
+        if (!pending) return null;
+
+        return {
+            streamerId: pending.record.streamerId,
+            twitchUserId: pending.record.twitchUserId,
+            authorizationId: pending.record.authorizationId!,
+            quarantinedAt: pending.quarantinedAt
+        };
+    }
+
+    // Internal credential access for a future guarded
+    // revocation executor. Never expose through an API,
+    // operator output, status response or logs.
+    readQuarantinedGrant(
+        twitchUserId: string,
+        authorizationId: string
+    ): TwitchTokenRecord | null {
+
+        this.requireLoaded();
+
+        const pending =
+            this.pendingRevocations.get(twitchUserId);
+
+        if (
+            !pending ||
+            pending.record.authorizationId !== authorizationId
+        ) {
+            return null;
+        }
+
+        return cloneRecord(pending.record);
+    }
+
+    async quarantine(
+        expected: TwitchTokenRecord
+    ): Promise<boolean> {
+
+        this.requireLoaded();
+        validateRecord(expected);
+
+        if (
+            !expected.authorizationId ||
+            !/^[1-9][0-9]{0,31}$/.test(expected.twitchUserId)
+        ) {
+            throw new Error(
+                "Identified Twitch authorization required for quarantine."
+            );
+        }
+
+        const snapshot = cloneRecord(expected);
+
+        return this.enqueue(async () => {
+
+            const current =
+                this.records.get(snapshot.streamerId);
+
+            if (
+                !current ||
+                current.authorizationId !== snapshot.authorizationId ||
+                current.twitchUserId !== snapshot.twitchUserId ||
+                current.accessToken !== snapshot.accessToken ||
+                current.refreshToken !== snapshot.refreshToken ||
+                current.updatedAt !== snapshot.updatedAt
+            ) {
+                return false;
+            }
+
+            if (
+                this.pendingRevocations.has(current.twitchUserId)
+            ) {
+                throw new Error(
+                    "Conflicting pending Twitch revocation."
+                );
+            }
+
+            const next = new Map(this.records);
+
+            const pending =
+                new Map(this.pendingRevocations);
+
+            next.delete(current.streamerId);
+
+            pending.set(current.twitchUserId, {
+                record: cloneRecord(current),
+                quarantinedAt: new Date().toISOString()
+            });
+
+            // One encrypted file replacement contains
+            // both removal from active records and
+            // creation of the quarantined record.
+            await this.persist(next, pending);
+
+            this.records = next;
+            this.pendingRevocations = pending;
+
+            return true;
+        });
     }
 
     private enqueue<T>(
@@ -470,6 +662,24 @@ export class TwitchTokenStore {
             }
             if (!snapshot && !current) return false;
 
+            if (snapshot) {
+
+                for (const pending of this.pendingRevocations.values()) {
+
+                    if (
+                        pending.record.twitchUserId ===
+                            snapshot.twitchUserId ||
+
+                        pending.record.streamerId ===
+                            snapshot.streamerId
+                    ) {
+                        throw new Error(
+                            "Pending Twitch revocation blocks authorization replacement."
+                        );
+                    }
+                }
+            }
+
             const next = new Map(this.records);
             if (snapshot) {
                 for (const existing of next.values()) {
@@ -519,6 +729,7 @@ export class TwitchTokenStore {
 
             this.loaded = false;
             this.records.clear();
+            this.pendingRevocations.clear();
 
             TwitchTokenStore.activePaths.delete(
                 this.filePath
@@ -528,13 +739,26 @@ export class TwitchTokenStore {
         }
     }
 
-    private async persist(records: Map<string, TwitchTokenRecord>): Promise<void> {
-        const database: TokenDatabase = {
-            version: 1,
-            records: [
-                ...records.values()
-            ]
-        };
+    private async persist(
+        records: Map<string, TwitchTokenRecord>,
+        pendingRevocations = this.pendingRevocations
+    ): Promise<void> {
+
+        const database: TokenDatabase =
+            pendingRevocations.size === 0
+
+                ? {
+                    version: 1,
+                    records: [...records.values()]
+                }
+
+                : {
+                    version: 2,
+                    records: [...records.values()],
+                    pendingRevocations: [
+                        ...pendingRevocations.values()
+                    ]
+                };
 
         const iv = randomBytes(12);
 

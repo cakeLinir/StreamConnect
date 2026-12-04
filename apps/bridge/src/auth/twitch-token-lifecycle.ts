@@ -120,6 +120,15 @@ export class TwitchTokenLifecycle {
     }
 
     isAuthorized(record: TwitchTokenRecord): boolean {
+
+        if (
+            this.options.tokens.hasPendingRevocation(
+                record.twitchUserId
+            )
+        ) {
+            return false;
+        }
+
         const state = this.states.get(record.streamerId);
         return !state || !this.matches(state, record) || state.terminal === undefined;
     }
@@ -136,6 +145,15 @@ export class TwitchTokenLifecycle {
         if (state.operation) {
             const previouslyRefreshed = state.lastRefreshedAt;
             const ready = await state.operation;
+
+            if (
+                this.options.tokens.hasPendingRevocation(
+                    ready.twitchUserId
+                )
+            ) {
+                throw new AuthorizationChanged();
+            }
+
             if (!rejected || previouslyRefreshed !== state.lastRefreshedAt ||
                 rejected.accessToken !== ready.accessToken ||
                 rejected.refreshToken !== ready.refreshToken ||
@@ -160,7 +178,17 @@ export class TwitchTokenLifecycle {
         const operation = this.track(this.check(record, state, forceRefresh));
         state.operation = operation;
         try {
-            return await operation;
+            const ready = await operation;
+
+            if (
+                this.options.tokens.hasPendingRevocation(
+                    ready.twitchUserId
+                )
+            ) {
+                throw new AuthorizationChanged();
+            }
+
+            return ready;
         } finally {
             if (state.operation === operation) delete state.operation;
         }
