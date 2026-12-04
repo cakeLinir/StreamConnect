@@ -5,7 +5,8 @@ import { timingSafeEqual, randomUUID } from "node:crypto";
 import { WebSocketServer, WebSocket } from "ws";
 
 import {
-    BridgeToGatewaySchema
+    BridgeToGatewaySchema,
+    GatewayToBridgeSchema
 } from "@hkc/streamconnect-shared";
 
 import { MessageStore } from "../messaging/message-store.js";
@@ -106,7 +107,32 @@ interface PendingControlRequest {
 }
 
 
+type PrivacyRequest = Extract<
+    ReturnType<typeof GatewayToBridgeSchema.parse>,
+    { type: "privacy.revocation.request" }
+>["payload"];
+
+type PrivacyResult = Extract<
+    ReturnType<typeof BridgeToGatewaySchema.parse>,
+    { type: "privacy.revocation.result" }
+>["payload"];
+
+type PrivacyEvidence =
+    NonNullable<PrivacyResult["evidence"]>;
+
+interface PendingPrivacyRequest {
+    socket: WebSocket;
+    request: PrivacyRequest;
+    resolve(evidence: PrivacyEvidence): void;
+    reject(error: Error): void;
+    timeout: ReturnType<typeof setTimeout>;
+}
+
 export interface GatewayRuntime {
+
+    requestPrivacyRevocation(
+        request: PrivacyRequest
+    ): Promise<PrivacyEvidence>;
     setPersistedChatHandler(
         handler: PersistedChatHandler | null
     ): void;
@@ -166,6 +192,58 @@ export async function startBridgeServer():
         new Map<string, PendingChatAuthorization>();
     const pendingControlRequests =
         new Map<string, PendingControlRequest>();
+
+    const pendingPrivacyRequests =
+        new Map<string, PendingPrivacyRequest>();
+
+    function settlePrivacyRequest(
+        id: string,
+        error?: Error,
+        evidence?: PrivacyEvidence
+    ): void {
+
+        const pending =
+            pendingPrivacyRequests.get(id);
+
+        if (!pending) return;
+
+        pendingPrivacyRequests.delete(id);
+
+        clearTimeout(pending.timeout);
+
+        if (error || !evidence) {
+
+            pending.reject(
+                error ??
+                new Error("Privacy evidence unavailable.")
+            );
+
+        } else {
+
+            pending.resolve(evidence);
+        }
+    }
+
+    function rejectPrivacyRequests(
+        socket: WebSocket
+    ): void {
+
+        for (
+            const [id, pending] of
+                pendingPrivacyRequests
+        ) {
+
+            if (pending.socket === socket) {
+
+                settlePrivacyRequest(
+                    id,
+                    new Error(
+                        "Bridge disconnected during privacy request."
+                    )
+                );
+            }
+        }
+    }
 
     function settleChatAuthorization(
         messageId: string,
@@ -365,6 +443,15 @@ export async function startBridgeServer():
                 }
 
                 initialized = true;
+
+                if (
+                    activeBridge &&
+                    activeBridge !== ws
+                ) {
+
+                    rejectPrivacyRequests(activeBridge);
+                }
+
                 activeBridge = ws;
 
                 ws.send(envelope("bridge.ready", {
@@ -432,6 +519,80 @@ export async function startBridgeServer():
                     undefined,
                     authorizationUrl.toString()
                 );
+                return;
+            }
+
+            if (message.type === "privacy.revocation.result") {
+
+                const response = message.payload;
+
+                const id =
+                    response.acknowledgedMessageId;
+
+                const pending =
+                    pendingPrivacyRequests.get(id);
+
+                if (
+                    !pending ||
+                    pending.socket !== ws ||
+                    activeBridge !== ws
+                ) {
+                    return;
+                }
+
+                const expected = pending.request;
+
+                const evidence = response.evidence;
+
+                if (
+                    response.operationId !==
+                        expected.operationId ||
+
+                    response.twitchUserId !==
+                        expected.twitchUserId ||
+
+                    response.authorizationId !==
+                        expected.authorizationId ||
+
+                    response.mode !== expected.mode ||
+
+                    !response.accepted ||
+                    !evidence ||
+
+                    (
+                        expected.authorizationId !== null &&
+                        evidence.kind !== "unknown" &&
+                        evidence.authorizationId !==
+                            expected.authorizationId
+                    ) ||
+
+                    (
+                        expected.mode !== "inspect" &&
+                        evidence.kind !== "known-access-tokens"
+                    ) ||
+
+                    (
+                        expected.authorizationId === null &&
+                        evidence.kind === "known-access-tokens"
+                    )
+                ) {
+
+                    settlePrivacyRequest(
+                        id,
+                        new Error(
+                            "Bridge privacy evidence rejected."
+                        )
+                    );
+
+                    return;
+                }
+
+                settlePrivacyRequest(
+                    id,
+                    undefined,
+                    evidence
+                );
+
                 return;
             }
 
@@ -674,6 +835,9 @@ export async function startBridgeServer():
         });
 
         ws.on("close", () => {
+
+            rejectPrivacyRequests(ws);
+
             if (activeBridge === ws) activeBridge = null;
             rejectBridgeAuthorizations(
                 ws,
@@ -702,6 +866,15 @@ export async function startBridgeServer():
         }
 
         stopping = true;
+
+        for (const id of pendingPrivacyRequests.keys()) {
+
+            settlePrivacyRequest(
+                id,
+                new Error("Gateway is shutting down.")
+            );
+        }
+
         for (const messageId of pendingChatAuthorizations.keys()) {
             settleChatAuthorization(
                 messageId,
@@ -828,6 +1001,119 @@ export async function startBridgeServer():
 
     return {
         messageStore,
+
+        async requestPrivacyRevocation(request) {
+
+            const ws = activeBridge;
+
+            if (
+                stopping ||
+                !ws ||
+                ws.readyState !== WebSocket.OPEN
+            ) {
+                throw new Error(
+                    "Bridge is not connected."
+                );
+            }
+
+            if (pendingPrivacyRequests.size >= 32) {
+                throw new Error(
+                    "Too many pending privacy requests."
+                );
+            }
+
+            const id = randomUUID();
+
+            const message =
+                GatewayToBridgeSchema.parse({
+
+                    protocolVersion:
+                        PROTOCOL_VERSION,
+
+                    messageId: id,
+
+                    type:
+                        "privacy.revocation.request",
+
+                    sentAt:
+                        new Date().toISOString(),
+
+                    payload: request
+                });
+
+            if (
+                message.type !==
+                    "privacy.revocation.request"
+            ) {
+                throw new Error(
+                    "Invalid privacy request."
+                );
+            }
+
+            return new Promise<PrivacyEvidence>(
+                (resolve, reject) => {
+
+                    const timeout = setTimeout(
+                        () => {
+
+                            settlePrivacyRequest(
+                                id,
+                                new Error(
+                                    "Bridge privacy request timed out."
+                                )
+                            );
+                        },
+
+                        request.mode === "inspect"
+                            ? 5000
+                            : 90000
+                    );
+
+                    pendingPrivacyRequests.set(id, {
+
+                        socket: ws,
+
+                        request: {
+                            ...message.payload
+                        },
+
+                        resolve,
+                        reject,
+                        timeout
+                    });
+
+                    try {
+
+                        ws.send(
+                            JSON.stringify(message),
+
+                            error => {
+
+                                if (error) {
+
+                                    settlePrivacyRequest(
+                                        id,
+                                        new Error(
+                                            "Bridge privacy request failed."
+                                        )
+                                    );
+                                }
+                            }
+                        );
+
+                    } catch {
+
+                        settlePrivacyRequest(
+                            id,
+                            new Error(
+                                "Bridge privacy request failed."
+                            )
+                        );
+                    }
+                }
+            );
+        },
+
         requestChatAuthorization(twitchUserId) {
             if (!/^[0-9]+$/.test(twitchUserId)) {
                 return Promise.reject(

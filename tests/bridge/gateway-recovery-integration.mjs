@@ -1,3 +1,6 @@
+import {
+    stripVTControlCharacters as stripRecoveryAnsi
+} from "node:util";
 
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -557,7 +560,7 @@ try {
             );
 
             assert.match(
-                gateway.output(),
+                stripRecoveryAnsi(gateway.output()),
                 /Stored chat messages:\s*1/
             );
         }

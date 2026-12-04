@@ -235,7 +235,153 @@ const TwitchSubscriptionStatus = Envelope.safeExtend({
     })
 });
 
+const PrivacyOperationId =
+    z.string().regex(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+    );
+
+const PrivacyTwitchUserId =
+    z.string().regex(/^[1-9][0-9]{0,31}$/);
+
+const PrivacyAuthorizationId =
+    z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/);
+
+const PrivacyRevocationMode =
+    z.enum(["inspect", "start", "resume"]);
+
+const PrivacyRevocationEvidence =
+    z.discriminatedUnion("kind", [
+
+        z.strictObject({
+            kind: z.literal("unknown")
+        }),
+
+        z.strictObject({
+            kind: z.literal("active"),
+
+            authorizationId:
+                PrivacyAuthorizationId.nullable()
+        }),
+
+        z.strictObject({
+            kind: z.literal("quarantined"),
+
+            authorizationId:
+                PrivacyAuthorizationId,
+
+            knownAccessTokens:
+                z.number().int().min(1).max(5),
+
+            revokedAccessTokens:
+                z.number().int().min(0).max(5),
+
+            knownSubscriptionPresent:
+                z.boolean(),
+
+            knownSubscriptionDeleted:
+                z.boolean()
+        }),
+
+        z.strictObject({
+            kind:
+                z.literal("known-access-tokens"),
+
+            authorizationId:
+                PrivacyAuthorizationId,
+
+            completedAt:
+                Timestamp,
+
+            knownAccessTokens:
+                z.number().int().min(1).max(5),
+
+            knownSubscriptionDeleted:
+                z.boolean()
+        })
+    ]).refine(value =>
+        value.kind !== "quarantined" ||
+        (
+            value.revokedAccessTokens <=
+                value.knownAccessTokens &&
+
+            (
+                !value.knownSubscriptionDeleted ||
+                value.knownSubscriptionPresent
+            ) &&
+
+            (
+                value.revokedAccessTokens === 0 ||
+                !value.knownSubscriptionPresent ||
+                value.knownSubscriptionDeleted
+            )
+        )
+    );
+
+const PrivacyRevocationRequestPayload =
+    z.strictObject({
+
+        operationId: PrivacyOperationId,
+
+        twitchUserId: PrivacyTwitchUserId,
+
+        authorizationId:
+            PrivacyAuthorizationId.nullable(),
+
+        mode: PrivacyRevocationMode,
+
+        confirmation: z.string().max(512).nullable()
+
+    }).refine(value =>
+
+        value.mode === "inspect"
+
+            ? value.confirmation === null
+
+            : (
+                value.authorizationId !== null &&
+
+                value.confirmation ===
+                    `${value.mode} ${value.operationId} ${value.twitchUserId} ${value.authorizationId}`
+            )
+    );
+
+const PrivacyRevocationResultPayload =
+    z.strictObject({
+
+        acknowledgedMessageId: z.uuid(),
+
+        operationId: PrivacyOperationId,
+
+        twitchUserId: PrivacyTwitchUserId,
+
+        authorizationId:
+            PrivacyAuthorizationId.nullable(),
+
+        mode: PrivacyRevocationMode,
+
+        accepted: z.boolean(),
+
+        evidence:
+            PrivacyRevocationEvidence.nullable()
+
+    }).refine(value =>
+        value.accepted
+            ? value.evidence !== null
+            : value.evidence === null
+    );
+
+const PrivacyRevocationResult = Envelope.safeExtend({
+    type: z.literal("privacy.revocation.result"),
+    payload: PrivacyRevocationResultPayload
+});
+
+const PrivacyRevocationRequest = Envelope.safeExtend({
+    type: z.literal("privacy.revocation.request"),
+    payload: PrivacyRevocationRequestPayload
+});
+
 export const BridgeToGatewaySchema = z.discriminatedUnion("type", [
+    PrivacyRevocationResult,
     BridgeHello,
     ChannelRegister,
     ChatAuthorizationResult,
@@ -303,6 +449,7 @@ const ChatAuthorizationRevokedAck = Envelope.safeExtend({
 });
 
 export const GatewayToBridgeSchema = z.discriminatedUnion("type", [
+    PrivacyRevocationRequest,
     BridgeReady,
     ChatAuthorizationRequest,
     ChatConnectionStatusRequest,

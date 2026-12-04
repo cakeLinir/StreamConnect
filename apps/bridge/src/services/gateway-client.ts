@@ -108,6 +108,33 @@ export type ChatAuthorizationDisconnectHandler = (
 
 export type ChatAuthorizationSnapshotProvider = () => string[];
 
+type PrivacyRequest = Extract<
+    ReturnType<typeof GatewayToBridgeSchema.parse>,
+    { type: "privacy.revocation.request" }
+>["payload"];
+
+type PrivacyResult = Extract<
+    ReturnType<typeof BridgeToGatewaySchema.parse>,
+    { type: "privacy.revocation.result" }
+>["payload"];
+
+export type PrivacyRevocationHandler = (
+    request: PrivacyRequest
+) => Promise<NonNullable<PrivacyResult["evidence"]>>;
+
+let privacyRevocationHandler:
+    PrivacyRevocationHandler | null = null;
+
+const seenPrivacyExecutions =
+    new Map<string, number>();
+
+export function setPrivacyRevocationHandler(
+    handler: PrivacyRevocationHandler | null
+): void {
+
+    privacyRevocationHandler = handler;
+}
+
 const registrations = new Map<string, RegistrationState>();
 const registrationMessages = new Map<string, string>();
 const authorizationRequests = new Map<
@@ -640,6 +667,143 @@ function connect(): void {
             return;
         }
 
+        if (message.type === "privacy.revocation.request") {
+
+            const request = message.payload;
+
+            const handler = privacyRevocationHandler;
+
+            const now = Date.now();
+
+            const createdAt =
+                Date.parse(message.sentAt);
+
+            function sendPrivacyResult(
+                evidence: PrivacyResult["evidence"]
+            ): void {
+
+                if (
+                    stopping ||
+                    !ready ||
+                    socket !== ws ||
+                    ws.readyState !== WebSocket.OPEN
+                ) {
+                    return;
+                }
+
+                const response =
+                    BridgeToGatewaySchema.safeParse({
+
+                        protocolVersion: 1,
+
+                        messageId: randomUUID(),
+
+                        type:
+                            "privacy.revocation.result",
+
+                        sentAt:
+                            new Date().toISOString(),
+
+                        payload: {
+
+                            acknowledgedMessageId:
+                                message.messageId,
+
+                            operationId:
+                                request.operationId,
+
+                            twitchUserId:
+                                request.twitchUserId,
+
+                            authorizationId:
+                                request.authorizationId,
+
+                            mode:
+                                request.mode,
+
+                            accepted:
+                                evidence !== null,
+
+                            evidence
+                        }
+                    });
+
+                if (!response.success) {
+                    ws.close(
+                        1008,
+                        "Invalid privacy response"
+                    );
+                    return;
+                }
+
+                ws.send(
+                    JSON.stringify(response.data)
+                );
+            }
+
+            if (
+                !handler ||
+                !Number.isFinite(createdAt) ||
+                createdAt > now + 5000 ||
+                now - createdAt >
+                    CHAT_AUTHORIZATION_REQUEST_MAX_AGE_MS
+            ) {
+                sendPrivacyResult(null);
+                return;
+            }
+
+            if (request.mode !== "inspect") {
+
+                for (
+                    const [id, expiresAt] of
+                        seenPrivacyExecutions
+                ) {
+                    if (expiresAt <= now) {
+                        seenPrivacyExecutions.delete(id);
+                    }
+                }
+
+                if (
+                    seenPrivacyExecutions.has(
+                        message.messageId
+                    ) ||
+                    seenPrivacyExecutions.size >= 1024
+                ) {
+                    sendPrivacyResult(null);
+                    return;
+                }
+
+                seenPrivacyExecutions.set(
+                    message.messageId,
+                    createdAt +
+                        CHAT_AUTHORIZATION_REQUEST_MAX_AGE_MS +
+                        5000
+                );
+            }
+
+            void Promise.resolve()
+                .then(() => handler(request))
+                .then(
+                    evidence =>
+                        sendPrivacyResult(evidence),
+
+                    () =>
+                        sendPrivacyResult(null)
+                )
+                .catch(() => {
+                    // Do not emit upstream details or
+                    // credentials in protocol errors.
+                    if (
+                        socket === ws &&
+                        ws.readyState === WebSocket.OPEN
+                    ) {
+                        ws.terminate();
+                    }
+                });
+
+            return;
+        }
+
         if (message.type === "chat.connection.status.request") {
             const requestCreatedAt = Date.parse(message.sentAt);
             const now = Date.now();
@@ -976,6 +1140,10 @@ export function closeGatewayClient():
 
     stopping = true;
     ready = false;
+
+    privacyRevocationHandler = null;
+
+    seenPrivacyExecutions.clear();
 
     clearReconnectTimer();
     clearHandshakeTimer();

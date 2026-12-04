@@ -2446,3 +2446,443 @@ test(
         assert.equal(f.requests(), 0);
     }
 );
+
+test(
+    "Authenticated Gateway and Bridge exchange exact revocation evidence over the actual WebSocket",
+    { timeout: 30000 },
+    async t => {
+
+        const revoked = [];
+
+        let allowRevocation = false;
+
+        const f = await fixture(
+            t,
+
+            async (url, request) => {
+
+                assert.ok(url.endsWith("/revoke"));
+
+                revoked.push(
+                    new URLSearchParams(request.body)
+                        .get("token")
+                );
+
+                return allowRevocation
+                    ? new Response(null, {
+                        status: 200
+                    })
+                    : Response.json({}, {
+                        status: 503
+                    });
+            }
+        );
+
+        const { createServer } =
+            await import("node:net");
+
+        const { setTimeout: delay } =
+            await import("node:timers/promises");
+
+        const directory = await mkdtemp(
+            join(tmpdir(), "hkc-privacy-wire-")
+        );
+
+        const reservation = createServer();
+
+        await new Promise((resolve, reject) => {
+
+            reservation.once("error", reject);
+
+            reservation.listen(
+                0,
+                "127.0.0.1",
+                resolve
+            );
+        });
+
+        const port =
+            reservation.address().port;
+
+        await new Promise((resolve, reject) => {
+
+            reservation.close(error =>
+                error ? reject(error) : resolve()
+            );
+        });
+
+        const settings = {
+
+            NODE_ENV: "test",
+
+            GATEWAY_BRIDGE_PORT:
+                String(port),
+
+            GATEWAY_DATABASE_PATH:
+                join(directory, "gateway.sqlite"),
+
+            BRIDGE_GATEWAY_URL:
+                `ws://127.0.0.1:${port}`,
+
+            BRIDGE_GATEWAY_SECRET:
+                randomBytes(32).toString("hex")
+        };
+
+        const previous =
+            Object.fromEntries(
+                Object.keys(settings).map(name => [
+                    name,
+                    process.env[name]
+                ])
+            );
+
+        let gateway;
+        let client;
+
+        try {
+
+            Object.assign(
+                process.env,
+                settings
+            );
+
+            const {
+                startBridgeServer
+            } = await import(
+                "../../apps/gateway/dist/connections/bridge-server.js"
+            );
+
+            const {
+                createPrivacyRevocationHandler
+            } = await import(
+                "../../apps/bridge/dist/services/privacy-revocation-handler.js"
+            );
+
+            gateway = await startBridgeServer();
+
+            client = await import(
+                "../../apps/bridge/dist/services/gateway-client.js"
+            );
+
+            const actualHandler =
+                createPrivacyRevocationHandler({
+
+                    tokens: f.tokens,
+
+                    subscriptions: f.manager,
+
+                    disconnect:
+                        twitchUserId =>
+                            f.manager.disconnectChatAuthorization(
+                                twitchUserId
+                            )
+                });
+
+            client.setPrivacyRevocationHandler(
+                actualHandler
+            );
+
+            const operationId = randomUUID();
+
+            function request(
+                mode,
+                authorizationId = f.first.authorizationId
+            ) {
+
+                const twitchUserId =
+                    f.first.twitchUserId;
+
+                return gateway.requestPrivacyRevocation({
+
+                    operationId,
+                    twitchUserId,
+                    authorizationId,
+                    mode,
+
+                    confirmation:
+                        mode === "inspect"
+                            ? null
+                            : `${mode} ${operationId} ${twitchUserId} ${authorizationId}`
+                });
+            }
+
+            // Only read-only handshake discovery may
+            // be retried. Never repeat execution requests.
+            let initial;
+
+            for (let attempt = 0; attempt < 100; attempt++) {
+
+                try {
+
+                    initial = await request(
+                        "inspect",
+                        null
+                    );
+
+                    break;
+
+                } catch {
+
+                    await delay(50);
+                }
+            }
+
+            assert.deepEqual(initial, {
+
+                kind: "active",
+
+                authorizationId:
+                    f.first.authorizationId
+            });
+
+            assert.equal(revoked.length, 0);
+
+            await assert.rejects(
+
+                request(
+                    "start",
+                    randomUUID()
+                ),
+
+                /privacy evidence rejected/
+            );
+
+            await assert.rejects(
+
+                gateway.requestPrivacyRevocation({
+
+                    operationId,
+
+                    twitchUserId: "10001",
+
+                    authorizationId:
+                        f.first.authorizationId,
+
+                    mode: "start",
+
+                    confirmation: "wrong"
+                })
+            );
+
+            assert.equal(revoked.length, 0);
+
+            // Actual Disconnect sends one external
+            // request and preserves quarantine on failure.
+            await assert.rejects(
+
+                request("start"),
+
+                /privacy evidence rejected/
+            );
+
+            assert.equal(revoked.length, 1);
+
+            assert.equal(
+                f.tokens.get(f.first.streamerId),
+                null
+            );
+
+            const pending =
+                await request("inspect");
+
+            assert.deepEqual(pending, {
+
+                kind: "quarantined",
+
+                authorizationId:
+                    f.first.authorizationId,
+
+                knownAccessTokens: 1,
+
+                revokedAccessTokens: 0,
+
+                knownSubscriptionPresent: false,
+
+                knownSubscriptionDeleted: false
+            });
+
+            await assert.rejects(
+
+                request(
+                    "resume",
+                    randomUUID()
+                ),
+
+                /privacy evidence rejected/
+            );
+
+            assert.equal(revoked.length, 1);
+
+            // Actual guarded recovery over the
+            // existing authenticated WebSocket.
+            allowRevocation = true;
+
+            const completed =
+                await request("resume");
+
+            assert.equal(
+                completed.kind,
+                "known-access-tokens"
+            );
+
+            assert.equal(
+                completed.authorizationId,
+                f.first.authorizationId
+            );
+
+            assert.equal(
+                completed.knownAccessTokens,
+                1
+            );
+
+            assert.ok(
+                Number.isFinite(
+                    Date.parse(completed.completedAt)
+                )
+            );
+
+            assert.equal(revoked.length, 2);
+
+            assert.deepEqual(
+                await request("inspect"),
+                completed
+            );
+
+            // Subject-only lookup must never select
+            // an arbitrary historical receipt.
+            assert.deepEqual(
+                await request("inspect", null),
+                { kind: "unknown" }
+            );
+
+            assert.equal(
+                f.tokens.getPendingRevocation("10001"),
+                null
+            );
+
+            // Verify Gateway rejection of mismatched
+            // evidence through the real wire protocol.
+            client.setPrivacyRevocationHandler(
+                async () => ({
+
+                    ...completed,
+
+                    authorizationId:
+                        randomUUID()
+                })
+            );
+
+            await assert.rejects(
+
+                request("inspect"),
+
+                /privacy evidence rejected/
+            );
+
+            client.setPrivacyRevocationHandler(
+                actualHandler
+            );
+
+            const replacement = grant(
+                f.first.streamerId,
+                f.first.twitchUserId
+            );
+
+            await f.tokens.save(replacement);
+
+            await assert.rejects(
+
+                request("resume"),
+
+                /privacy evidence rejected/
+            );
+
+            await assert.rejects(
+
+                request("start"),
+
+                /privacy evidence rejected/
+            );
+
+            assert.deepEqual(
+                f.tokens.get(f.first.streamerId),
+                replacement
+            );
+
+            assert.deepEqual(
+                await request("inspect"),
+                completed
+            );
+
+            assert.deepEqual(
+                await request("inspect", null),
+                {
+                    kind: "active",
+
+                    authorizationId:
+                        replacement.authorizationId
+                }
+            );
+
+            assert.deepEqual(
+                f.tokens.get(f.second.streamerId),
+                f.second
+            );
+
+            assert.equal(revoked.length, 2);
+
+            assert.ok(
+                !JSON.stringify(completed)
+                    .includes(f.first.accessToken)
+            );
+
+            assert.ok(
+                !JSON.stringify(completed)
+                    .includes(f.first.refreshToken)
+            );
+
+            await client.closeGatewayClient();
+
+            await assert.rejects(
+                request("inspect"),
+                /Bridge is not connected/
+            );
+
+        } finally {
+
+            try {
+
+                await client?.closeGatewayClient();
+
+            } finally {
+
+                try {
+
+                    await gateway?.close();
+
+                } finally {
+
+                    for (
+                        const [name, value] of
+                            Object.entries(previous)
+                    ) {
+
+                        if (value === undefined) {
+
+                            delete process.env[name];
+
+                        } else {
+
+                            process.env[name] = value;
+                        }
+                    }
+
+                    await rm(directory, {
+                        recursive: true,
+                        force: true
+                    });
+                }
+            }
+        }
+    }
+);

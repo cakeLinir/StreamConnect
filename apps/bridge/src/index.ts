@@ -1,6 +1,10 @@
 import { APP_VERSION } from "./version.js";
 
 import {
+    createPrivacyRevocationHandler
+} from "./services/privacy-revocation-handler.js";
+
+import {
     loadBridgeConfig
 } from "./config.js";
 
@@ -279,6 +283,29 @@ async function main(): Promise<void> {
                     .disconnectChatAuthorization(twitchUserId);
             }
         );
+        gateway.setPrivacyRevocationHandler(
+            createPrivacyRevocationHandler({
+
+                tokens: runtime.tokens,
+
+                subscriptions: manager,
+
+                async disconnect(twitchUserId) {
+
+                    if (!eventSubConnections) {
+                        throw new Error(
+                            "Chat disconnection unavailable."
+                        );
+                    }
+
+                    await eventSubConnections
+                        .disconnectChatAuthorization(
+                            twitchUserId
+                        );
+                }
+            })
+        );
+
         gatewaySetChatAuthorizationSnapshotProvider(
             () => manager.getAuthorizedTwitchUserIds()
         );
