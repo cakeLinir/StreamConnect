@@ -107,7 +107,15 @@ export class TwitchTokenLifecycle {
         const ids = this.options.tokens.listStreamerIds();
         await Promise.allSettled(ids.map(async id => {
             const record = this.options.tokens.get(id);
-            if (!record) return;
+
+            if (
+                !record ||
+                this.options.tokens.isRevocationTransition(
+                    record.twitchUserId
+                )
+            ) {
+                return;
+            }
             const state = this.stateFor(record);
             if (state.terminal) {
                 if (!state.operation && this.now() >= state.nextAttemptAt) {
@@ -123,6 +131,9 @@ export class TwitchTokenLifecycle {
 
         if (
             this.options.tokens.hasPendingRevocation(
+                record.twitchUserId
+            ) ||
+            this.options.tokens.isRevocationTransition(
                 record.twitchUserId
             )
         ) {
@@ -140,6 +151,17 @@ export class TwitchTokenLifecycle {
         if (this.closed) throw new Error("Twitch token lifecycle is closed.");
         const record = this.options.tokens.get(streamerId);
         if (!record) throw new Error("No Twitch chat authorization.");
+
+        if (
+            this.options.tokens.isRevocationTransition(
+                record.twitchUserId
+            )
+        ) {
+            throw new Error(
+                "Twitch revocation transition in progress."
+            );
+        }
+
         const state = this.stateFor(record);
 
         if (state.operation) {
@@ -148,6 +170,9 @@ export class TwitchTokenLifecycle {
 
             if (
                 this.options.tokens.hasPendingRevocation(
+                    ready.twitchUserId
+                ) ||
+                this.options.tokens.isRevocationTransition(
                     ready.twitchUserId
                 )
             ) {
@@ -183,6 +208,9 @@ export class TwitchTokenLifecycle {
             if (
                 this.options.tokens.hasPendingRevocation(
                     ready.twitchUserId
+                ) ||
+                this.options.tokens.isRevocationTransition(
+                    ready.twitchUserId
                 )
             ) {
                 throw new AuthorizationChanged();
@@ -217,6 +245,14 @@ export class TwitchTokenLifecycle {
         record: TwitchTokenRecord,
         reason: "authorization_revoked" | "disconnected_by_user"
     ): Promise<boolean> {
+        if (
+            this.options.tokens.isRevocationTransition(
+                record.twitchUserId
+            )
+        ) {
+            return false;
+        }
+
         const current = this.options.tokens.get(record.streamerId);
         if (!current || current.authorizationId !== record.authorizationId ||
             current.twitchUserId !== record.twitchUserId) return false;
@@ -238,6 +274,147 @@ export class TwitchTokenLifecycle {
             }
         }
         return true;
+    }
+
+    quarantineForRevocation(
+        twitchUserId: string,
+        authorizationId: string
+    ): Promise<boolean> {
+
+        if (this.closed) {
+            return Promise.reject(
+                new Error("Twitch token lifecycle is closed.")
+            );
+        }
+
+        return this.track(
+            this.performQuarantine(
+                twitchUserId,
+                authorizationId
+            )
+        );
+    }
+
+    private async performQuarantine(
+        twitchUserId: string,
+        authorizationId: string
+    ): Promise<boolean> {
+
+        if (
+            typeof authorizationId !== "string" ||
+            authorizationId.trim().length === 0
+        ) {
+            throw new Error(
+                "Identified Twitch authorization required."
+            );
+        }
+
+        // This synchronous reservation precedes the
+        // first await in the transition.
+        const release =
+            this.options.tokens.beginRevocationTransition(
+                twitchUserId
+            );
+
+        try {
+
+            const streamerId =
+                this.options.tokens.listStreamerIds().find(id =>
+                    this.options.tokens.get(id)?.twitchUserId ===
+                        twitchUserId
+                );
+
+            const original = streamerId
+                ? this.options.tokens.get(streamerId)
+                : null;
+
+            if (
+                !original ||
+                original.authorizationId !== authorizationId
+            ) {
+                throw new Error(
+                    "Twitch authorization identity changed."
+                );
+            }
+
+            const state = this.stateFor(original);
+
+            const related: TwitchTokenRecord[] = [
+                original
+            ];
+
+            const captureIssued = (): void => {
+
+                const issued = state.issued;
+
+                if (!issued) return;
+
+                related.push({
+                    ...original,
+
+                    accessToken:
+                        issued.tokens.accessToken,
+
+                    refreshToken:
+                        issued.tokens.refreshToken,
+
+                    scopes:
+                        [...issued.tokens.scopes],
+
+                    expiresAt:
+                        new Date(issued.expiresAt).toISOString()
+                });
+            };
+
+            // Capture a staged credential that may be
+            // replaced by the already running operation.
+            captureIssued();
+
+            // Existing maintenance may finish, but no
+            // new lifecycle operation can be acquired.
+            await state.operation?.catch(() => undefined);
+
+            await this.options.tokens.flush();
+
+            captureIssued();
+
+            const current =
+                this.options.tokens.get(original.streamerId);
+
+            if (
+                !current ||
+                current.twitchUserId !== twitchUserId ||
+                current.authorizationId !== authorizationId
+            ) {
+                throw new Error(
+                    "Twitch authorization identity changed during transition."
+                );
+            }
+
+            const stored =
+                await this.options.tokens.quarantine(
+                    current,
+                    related
+                );
+
+            if (!stored) {
+                throw new Error(
+                    "Twitch authorization changed before quarantine persistence."
+                );
+            }
+
+            // Only discard the in-memory staged credentials
+            // after the encrypted quarantine was saved.
+            if (this.states.get(original.streamerId) === state) {
+                this.states.delete(original.streamerId);
+            }
+
+            return true;
+
+        } finally {
+
+            release();
+        }
     }
 
     async settle(streamerId: string): Promise<void> {
@@ -430,6 +607,17 @@ export class TwitchTokenLifecycle {
         state: AccountState,
         reason: TerminalReason
     ): Promise<boolean> {
+
+        // Do not discard staged credentials while the
+        // coordinated quarantine transition is capturing them.
+        if (
+            this.options.tokens.isRevocationTransition(
+                record.twitchUserId
+            )
+        ) {
+            return false;
+        }
+
         if (!state.terminal) {
             state.terminal = reason;
             delete state.issued;

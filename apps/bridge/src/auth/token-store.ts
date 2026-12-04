@@ -37,6 +37,7 @@ interface EncryptedFile {
 interface QuarantinedGrant {
     record: TwitchTokenRecord;
     quarantinedAt: string;
+    relatedRecords?: TwitchTokenRecord[];
 }
 
 export interface PendingRevocationMetadata {
@@ -47,7 +48,7 @@ export interface PendingRevocationMetadata {
 }
 
 interface TokenDatabase {
-    version: 1 | 2;
+    version: 1 | 2 | 3;
     records: TwitchTokenRecord[];
     pendingRevocations?: QuarantinedGrant[];
 }
@@ -188,6 +189,12 @@ export class TwitchTokenStore {
 
     private pendingRevocations =
         new Map<string, QuarantinedGrant>();
+
+    private readonly revocationTransitions =
+        new Set<string>();
+
+    private readonly oauthCompletions =
+        new Set<string>();
 
     private loaded = false;
     private loading: Promise<void> | null = null;
@@ -360,14 +367,14 @@ export class TwitchTokenStore {
             database as Record<string, unknown>;
 
         if (
-            (parsed.version !== 1 && parsed.version !== 2) ||
+            (parsed.version !== 1 && parsed.version !== 2 && parsed.version !== 3) ||
             !Array.isArray(parsed.records) ||
             (
                 parsed.version === 1 &&
                 parsed.pendingRevocations !== undefined
             ) ||
             (
-                parsed.version === 2 &&
+                (parsed.version === 2 || parsed.version === 3) &&
                 !Array.isArray(parsed.pendingRevocations)
             )
         ) {
@@ -413,7 +420,7 @@ export class TwitchTokenStore {
         const quarantined =
             new Map<string, QuarantinedGrant>();
 
-        const pending = parsed.version === 2
+        const pending = parsed.version === 2 || parsed.version === 3
             ? parsed.pendingRevocations as unknown[]
             : [];
 
@@ -453,9 +460,46 @@ export class TwitchTokenStore {
                 );
             }
 
+            const relatedRecords: TwitchTokenRecord[] = [];
+
+            if (item.relatedRecords !== undefined) {
+
+                if (
+                    parsed.version !== 3 ||
+                    !Array.isArray(item.relatedRecords) ||
+                    item.relatedRecords.length === 0 ||
+                    item.relatedRecords.length > 4
+                ) {
+                    throw new Error(
+                        "Invalid related quarantine credentials."
+                    );
+                }
+
+                for (const related of item.relatedRecords) {
+
+                    validateRecord(related);
+
+                    if (
+                        related.streamerId !== record.streamerId ||
+                        related.twitchUserId !== record.twitchUserId ||
+                        related.authorizationId !== record.authorizationId
+                    ) {
+                        throw new Error(
+                            "Quarantined credential identity mismatch."
+                        );
+                    }
+
+                    relatedRecords.push(cloneRecord(related));
+                }
+            }
+
             quarantined.set(record.twitchUserId, {
                 record: cloneRecord(record),
-                quarantinedAt: item.quarantinedAt
+                quarantinedAt: item.quarantinedAt,
+
+                ...(relatedRecords.length > 0 && {
+                    relatedRecords
+                })
             });
 
             twitchUserIds.add(record.twitchUserId);
@@ -491,6 +535,72 @@ export class TwitchTokenStore {
         this.requireLoaded();
 
         return [...this.records.keys()];
+    }
+
+    isRevocationTransition(twitchUserId: string): boolean {
+        this.requireLoaded();
+
+        return this.revocationTransitions.has(twitchUserId);
+    }
+
+    beginRevocationTransition(
+        twitchUserId: string
+    ): () => void {
+
+        this.requireLoaded();
+
+        if (!/^[1-9][0-9]{0,31}$/.test(twitchUserId)) {
+            throw new Error("Invalid Twitch user ID.");
+        }
+
+        if (this.oauthCompletions.has(twitchUserId)) {
+            throw new Error(
+                "OAuth completion in progress."
+            );
+        }
+
+        if (
+            this.revocationTransitions.has(twitchUserId) ||
+            this.pendingRevocations.has(twitchUserId)
+        ) {
+            throw new Error(
+                "Twitch revocation already pending."
+            );
+        }
+
+        this.revocationTransitions.add(twitchUserId);
+
+        return () => {
+            this.revocationTransitions.delete(twitchUserId);
+        };
+    }
+
+    beginOAuthCompletion(
+        twitchUserId: string
+    ): () => void {
+
+        this.requireLoaded();
+
+        if (
+            this.revocationTransitions.has(twitchUserId) ||
+            this.pendingRevocations.has(twitchUserId)
+        ) {
+            throw new Error(
+                "Pending Twitch revocation blocks OAuth completion."
+            );
+        }
+
+        if (this.oauthCompletions.has(twitchUserId)) {
+            throw new Error(
+                "OAuth completion already in progress."
+            );
+        }
+
+        this.oauthCompletions.add(twitchUserId);
+
+        return () => {
+            this.oauthCompletions.delete(twitchUserId);
+        };
     }
 
     hasPendingRevocation(twitchUserId: string): boolean {
@@ -541,8 +651,34 @@ export class TwitchTokenStore {
         return cloneRecord(pending.record);
     }
 
+    // Internal access only. Never return these records
+    // through the operator or Gateway status interface.
+    readQuarantinedCredentials(
+        twitchUserId: string,
+        authorizationId: string
+    ): TwitchTokenRecord[] | null {
+
+        this.requireLoaded();
+
+        const pending =
+            this.pendingRevocations.get(twitchUserId);
+
+        if (
+            !pending ||
+            pending.record.authorizationId !== authorizationId
+        ) {
+            return null;
+        }
+
+        return [
+            pending.record,
+            ...(pending.relatedRecords ?? [])
+        ].map(record => cloneRecord(record));
+    }
+
     async quarantine(
-        expected: TwitchTokenRecord
+        expected: TwitchTokenRecord,
+        relatedRecords: TwitchTokenRecord[] = []
     ): Promise<boolean> {
 
         this.requireLoaded();
@@ -558,6 +694,41 @@ export class TwitchTokenStore {
         }
 
         const snapshot = cloneRecord(expected);
+
+        if (relatedRecords.length > 4) {
+            throw new Error(
+                "Too many related quarantine credentials."
+            );
+        }
+
+        const relatedSnapshots: TwitchTokenRecord[] = [];
+
+        for (const related of relatedRecords) {
+
+            validateRecord(related);
+
+            if (
+                related.streamerId !== snapshot.streamerId ||
+                related.twitchUserId !== snapshot.twitchUserId ||
+                related.authorizationId !== snapshot.authorizationId
+            ) {
+                throw new Error(
+                    "Related quarantine credential identity mismatch."
+                );
+            }
+
+            const duplicate = [
+                snapshot,
+                ...relatedSnapshots
+            ].some(item =>
+                item.accessToken === related.accessToken &&
+                item.refreshToken === related.refreshToken
+            );
+
+            if (!duplicate) {
+                relatedSnapshots.push(cloneRecord(related));
+            }
+        }
 
         return this.enqueue(async () => {
 
@@ -592,7 +763,11 @@ export class TwitchTokenStore {
 
             pending.set(current.twitchUserId, {
                 record: cloneRecord(current),
-                quarantinedAt: new Date().toISOString()
+                quarantinedAt: new Date().toISOString(),
+
+                ...(relatedSnapshots.length > 0 && {
+                    relatedRecords: relatedSnapshots
+                })
             });
 
             // One encrypted file replacement contains
@@ -753,7 +928,13 @@ export class TwitchTokenStore {
                 }
 
                 : {
-                    version: 2,
+                    version: [...pendingRevocations.values()]
+                        .some(item =>
+                            (item.relatedRecords?.length ?? 0) > 0
+                        )
+                        ? 3
+                        : 2,
+
                     records: [...records.values()],
                     pendingRevocations: [
                         ...pendingRevocations.values()

@@ -82,6 +82,9 @@ export class TwitchOAuthService {
         if (
             this.options.tokens.hasPendingRevocation(
                 twitchUserId
+            ) ||
+            this.options.tokens.isRevocationTransition(
+                twitchUserId
             )
         ) {
             throw new Error(
@@ -185,6 +188,13 @@ export class TwitchOAuthService {
             );
         }
 
+        const release =
+            this.options.tokens.beginOAuthCompletion(
+                pending.expectedTwitchUserId
+            );
+
+        try {
+
         const issued =
             await this.options.oauth.exchangeCode(code);
 
@@ -280,5 +290,10 @@ export class TwitchOAuthService {
             twitchUserId: identity.userId,
             twitchLogin: identity.login
         };
+
+        } finally {
+
+            release();
+        }
     }
 }

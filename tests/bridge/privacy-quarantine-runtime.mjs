@@ -66,7 +66,7 @@ function grant(streamerId, twitchUserId) {
     };
 }
 
-async function fixture(t) {
+async function fixture(t, requestHandler) {
 
     const directory = await mkdtemp(
         join(tmpdir(), "hkc-privacy-quarantine-")
@@ -101,6 +101,10 @@ async function fixture(t) {
         fetchImpl: async (url, request) => {
 
             externalRequests++;
+
+            if (requestHandler) {
+                return requestHandler(url, request);
+            }
 
             if (
                 url === "https://id.twitch.tv/oauth2/validate" &&
@@ -691,6 +695,445 @@ test(
                 legacy.twitchUserId
             ),
             null
+        );
+    }
+);
+
+function issuedResponse(accessToken, refreshToken) {
+
+    return Response.json({
+        access_token: accessToken,
+        refresh_token: refreshToken,
+        expires_in: 3600,
+        scope: SCOPES,
+        token_type: "bearer"
+    });
+}
+
+function validatedResponse(userId, login) {
+
+    return Response.json({
+        client_id: "isolated-quarantine-test",
+        user_id: userId,
+        login,
+        scopes: SCOPES,
+        expires_in: 3600
+    });
+}
+
+function createService(f) {
+
+    return new TwitchOAuthService({
+        states: new OAuthStateStore(),
+        oauth: f.oauth,
+        tokens: f.tokens,
+        redirectUri:
+            "http://127.0.0.1:3003/bridge/auth/twitch/callback",
+        requiredScopes: SCOPES
+    });
+}
+
+test(
+    "Quarantine settles an in-flight refresh and preserves both known credential generations",
+    { timeout: 10000 },
+    async t => {
+
+        const entered = Promise.withResolvers();
+        const release = Promise.withResolvers();
+
+        const rotatedAccess = "fixture-transition-access";
+        const rotatedRefresh = "fixture-transition-refresh";
+
+        const f = await fixture(t, async (url, request) => {
+
+            if (url.endsWith("/validate")) {
+
+                const token =
+                    request.headers.Authorization;
+
+                if (token === `OAuth ${rotatedAccess}`) {
+                    return validatedResponse("10001", "first");
+                }
+
+                return Response.json({}, { status: 401 });
+            }
+
+            assert.ok(url.endsWith("/token"));
+
+            entered.resolve();
+
+            await release.promise;
+
+            return issuedResponse(
+                rotatedAccess,
+                rotatedRefresh
+            );
+        });
+
+        const refresh =
+            f.lifecycle.getToken(f.first.streamerId);
+
+        const refreshRejected = assert.rejects(
+            refresh,
+            /changed during token maintenance/
+        );
+
+        await entered.promise;
+
+        const transition =
+            f.lifecycle.quarantineForRevocation(
+                f.first.twitchUserId,
+                f.first.authorizationId
+            );
+
+        // Attach immediately so a failure cannot become
+        // an unhandled promise rejection.
+        void transition.catch(() => undefined);
+
+        try {
+
+            assert.equal(
+                f.lifecycle.isAuthorized(f.first),
+                false
+            );
+
+            await assert.rejects(
+                f.lifecycle.getToken(f.first.streamerId),
+                /revocation transition in progress/
+            );
+
+            assert.throws(
+                () => createService(f)
+                    .createAuthorizationForTwitchUser(
+                        f.first.twitchUserId
+                    ),
+                /Pending Twitch revocation/
+            );
+
+            await assert.rejects(
+                f.lifecycle.quarantineForRevocation(
+                    f.first.twitchUserId,
+                    f.first.authorizationId
+                ),
+                /revocation already pending/
+            );
+
+        } finally {
+
+            release.resolve();
+
+            await refreshRejected;
+
+            assert.equal(await transition, true);
+        }
+
+        await f.restart();
+
+        assert.equal(
+            f.tokens.get(f.first.streamerId),
+            null
+        );
+
+        const captured =
+            f.tokens.readQuarantinedCredentials(
+                f.first.twitchUserId,
+                f.first.authorizationId
+            );
+
+        assert.equal(captured.length, 2);
+
+        assert.equal(
+            captured[0].accessToken,
+            rotatedAccess
+        );
+
+        assert.equal(
+            captured[0].refreshToken,
+            rotatedRefresh
+        );
+
+        assert.equal(
+            captured[1].accessToken,
+            f.first.accessToken
+        );
+
+        const stored =
+            await f.inspectEncryptedDatabase();
+
+        assert.equal(stored.version, 3);
+
+        assert.deepEqual(
+            f.tokens.get(f.second.streamerId),
+            f.second
+        );
+
+        await assert.rejects(
+            f.lifecycle.getToken(f.first.streamerId),
+            /No Twitch chat authorization/
+        );
+    }
+);
+
+test(
+    "A previously staged but unpersisted refresh is captured without another token request",
+    { timeout: 10000 },
+    async t => {
+
+        const stagedAccess = "fixture-staged-access";
+        const stagedRefresh = "fixture-staged-refresh";
+
+        const f = await fixture(t, async (url, request) => {
+
+            if (url.endsWith("/validate")) {
+
+                return Response.json(
+                    {},
+                    {
+                        status:
+                            request.headers.Authorization ===
+                                `OAuth ${stagedAccess}`
+                                ? 403
+                                : 401
+                    }
+                );
+            }
+
+            assert.ok(url.endsWith("/token"));
+
+            return issuedResponse(
+                stagedAccess,
+                stagedRefresh
+            );
+        });
+
+        await assert.rejects(
+            f.lifecycle.getToken(f.first.streamerId),
+            { httpStatus: 403 }
+        );
+
+        assert.equal(
+            f.tokens.get(f.first.streamerId).accessToken,
+            f.first.accessToken
+        );
+
+        const requestsBefore = f.requests();
+
+        assert.equal(
+            await f.lifecycle.quarantineForRevocation(
+                f.first.twitchUserId,
+                f.first.authorizationId
+            ),
+            true
+        );
+
+        assert.equal(
+            f.requests(),
+            requestsBefore
+        );
+
+        await f.restart();
+
+        const captured =
+            f.tokens.readQuarantinedCredentials(
+                f.first.twitchUserId,
+                f.first.authorizationId
+            );
+
+        assert.equal(captured.length, 2);
+
+        assert.ok(
+            captured.some(record =>
+                record.accessToken === stagedAccess &&
+                record.refreshToken === stagedRefresh
+            )
+        );
+
+        assert.ok(
+            captured.some(record =>
+                record.accessToken === f.first.accessToken
+            )
+        );
+
+        assert.equal(
+            f.tokens.get(f.first.streamerId),
+            null
+        );
+    }
+);
+
+test(
+    "An active OAuth completion blocks quarantine and a stale authorization cannot affect the replacement",
+    { timeout: 10000 },
+    async t => {
+
+        const entered = Promise.withResolvers();
+        const release = Promise.withResolvers();
+
+        const f = await fixture(t, async url => {
+
+            if (url.endsWith("/token")) {
+
+                entered.resolve();
+
+                await release.promise;
+
+                return issuedResponse(
+                    "fixture-new-oauth-access",
+                    "fixture-new-oauth-refresh"
+                );
+            }
+
+            assert.ok(url.endsWith("/validate"));
+
+            return validatedResponse("10001", "first");
+        });
+
+        const service = createService(f);
+
+        const url = new URL(
+            service.createAuthorizationForTwitchUser(
+                f.first.twitchUserId
+            )
+        );
+
+        const completing =
+            service.completeAuthorization(
+                url.searchParams.get("state"),
+                "synthetic-oauth-code"
+            );
+
+        void completing.catch(() => undefined);
+
+        await entered.promise;
+
+        try {
+
+            await assert.rejects(
+                f.lifecycle.quarantineForRevocation(
+                    f.first.twitchUserId,
+                    f.first.authorizationId
+                ),
+                /OAuth completion in progress/
+            );
+
+            assert.equal(
+                f.tokens.getPendingRevocation(
+                    f.first.twitchUserId
+                ),
+                null
+            );
+
+        } finally {
+
+            release.resolve();
+
+            await completing;
+        }
+
+        const replacement =
+            f.tokens.get(f.first.streamerId);
+
+        assert.notEqual(
+            replacement.authorizationId,
+            f.first.authorizationId
+        );
+
+        await assert.rejects(
+            f.lifecycle.quarantineForRevocation(
+                f.first.twitchUserId,
+                f.first.authorizationId
+            ),
+            /authorization identity changed/
+        );
+
+        assert.deepEqual(
+            f.tokens.get(f.first.streamerId),
+            replacement
+        );
+
+        assert.equal(
+            f.tokens.isRevocationTransition(
+                f.first.twitchUserId
+            ),
+            false
+        );
+    }
+);
+
+test(
+    "Related credentials from another authorization cannot enter the quarantine",
+    async t => {
+
+        const f = await fixture(t);
+
+        await assert.rejects(
+            f.tokens.quarantine(
+                f.first,
+                [f.second]
+            ),
+            /credential identity mismatch/
+        );
+
+        assert.deepEqual(
+            f.tokens.get(f.first.streamerId),
+            f.first
+        );
+
+        assert.deepEqual(
+            f.tokens.get(f.second.streamerId),
+            f.second
+        );
+
+        assert.equal(
+            f.tokens.getPendingRevocation(
+                f.first.twitchUserId
+            ),
+            null
+        );
+    }
+);
+
+test(
+    "An OAuth failure releases its reservation for a subsequent coordinated quarantine",
+    async t => {
+
+        const f = await fixture(t, async () =>
+            Response.json({}, { status: 400 })
+        );
+
+        const service = createService(f);
+
+        const url = new URL(
+            service.createAuthorizationForTwitchUser(
+                f.first.twitchUserId
+            )
+        );
+
+        await assert.rejects(
+            service.completeAuthorization(
+                url.searchParams.get("state"),
+                "synthetic-invalid-code"
+            )
+        );
+
+        assert.equal(
+            await f.lifecycle.quarantineForRevocation(
+                f.first.twitchUserId,
+                f.first.authorizationId
+            ),
+            true
+        );
+
+        assert.equal(
+            f.tokens.get(f.first.streamerId),
+            null
+        );
+
+        assert.equal(
+            f.tokens.hasPendingRevocation(
+                f.first.twitchUserId
+            ),
+            true
         );
     }
 );
