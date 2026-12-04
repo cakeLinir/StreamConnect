@@ -40,6 +40,11 @@ interface QuarantinedGrant {
     quarantinedAt: string;
     relatedRecords?: TwitchTokenRecord[];
     subscriptionId?: string;
+
+    progress?: {
+        subscriptionDeleted: boolean;
+        revokedAccessTokens: number;
+    };
 }
 
 export interface KnownAccessRevocationReceipt {
@@ -59,7 +64,7 @@ export interface PendingRevocationMetadata {
 }
 
 interface TokenDatabase {
-    version: 1 | 2 | 3 | 4;
+    version: 1 | 2 | 3 | 4 | 5;
     records: TwitchTokenRecord[];
     pendingRevocations?: QuarantinedGrant[];
     revocationReceipts?: KnownAccessRevocationReceipt[];
@@ -383,14 +388,14 @@ export class TwitchTokenStore {
             database as Record<string, unknown>;
 
         if (
-            (parsed.version !== 1 && parsed.version !== 2 && parsed.version !== 3 && parsed.version !== 4) ||
+            (parsed.version !== 1 && parsed.version !== 2 && parsed.version !== 3 && parsed.version !== 4 && parsed.version !== 5) ||
             !Array.isArray(parsed.records) ||
             (
                 parsed.version === 1 &&
                 parsed.pendingRevocations !== undefined
             ) ||
             (
-                (parsed.version === 2 || parsed.version === 3 || parsed.version === 4) &&
+                (parsed.version === 2 || parsed.version === 3 || parsed.version === 4 || parsed.version === 5) &&
                 !Array.isArray(parsed.pendingRevocations)
             )
         ) {
@@ -436,7 +441,7 @@ export class TwitchTokenStore {
         const quarantined =
             new Map<string, QuarantinedGrant>();
 
-        const pending = parsed.version === 2 || parsed.version === 3 || parsed.version === 4
+        const pending = parsed.version === 2 || parsed.version === 3 || parsed.version === 4 || parsed.version === 5
             ? parsed.pendingRevocations as unknown[]
             : [];
 
@@ -481,7 +486,7 @@ export class TwitchTokenStore {
             if (item.relatedRecords !== undefined) {
 
                 if (
-                    (parsed.version !== 3 && parsed.version !== 4) ||
+                    (parsed.version !== 3 && parsed.version !== 4 && parsed.version !== 5) ||
                     !Array.isArray(item.relatedRecords) ||
                     item.relatedRecords.length === 0 ||
                     item.relatedRecords.length > 4
@@ -512,7 +517,7 @@ export class TwitchTokenStore {
             if (
                 item.subscriptionId !== undefined &&
                 (
-                    parsed.version !== 4 ||
+                    (parsed.version !== 4 && parsed.version !== 5) ||
                     typeof item.subscriptionId !== "string" ||
                     !item.subscriptionId.trim() ||
                     item.subscriptionId.length > 512
@@ -523,9 +528,67 @@ export class TwitchTokenStore {
                 );
             }
 
+            let progress: QuarantinedGrant["progress"];
+
+            if (item.progress !== undefined) {
+
+                if (
+                    parsed.version !== 5 ||
+                    !item.progress ||
+                    typeof item.progress !== "object" ||
+                    Array.isArray(item.progress)
+                ) {
+                    throw new Error(
+                        "Invalid encrypted revocation progress."
+                    );
+                }
+
+                const value =
+                    item.progress as Record<string, unknown>;
+
+                const total = new Set(
+                    [record, ...relatedRecords]
+                        .map(entry => entry.accessToken)
+                ).size;
+
+                if (
+                    Object.keys(value).length !== 2 ||
+                    typeof value.subscriptionDeleted !== "boolean" ||
+                    typeof value.revokedAccessTokens !== "number" ||
+                    !Number.isSafeInteger(value.revokedAccessTokens) ||
+                    value.revokedAccessTokens < 0 ||
+                    value.revokedAccessTokens > total ||
+                    (
+                        value.subscriptionDeleted &&
+                        item.subscriptionId === undefined
+                    ) ||
+                    (
+                        value.revokedAccessTokens > 0 &&
+                        item.subscriptionId !== undefined &&
+                        !value.subscriptionDeleted
+                    )
+                ) {
+                    throw new Error(
+                        "Invalid revocation checkpoint sequence."
+                    );
+                }
+
+                progress = {
+                    subscriptionDeleted:
+                        value.subscriptionDeleted,
+
+                    revokedAccessTokens:
+                        value.revokedAccessTokens
+                };
+            }
+
             quarantined.set(record.twitchUserId, {
                 record: cloneRecord(record),
                 quarantinedAt: item.quarantinedAt,
+
+                ...(progress !== undefined && {
+                    progress
+                }),
 
                 ...(typeof item.subscriptionId === "string" && {
                     subscriptionId: item.subscriptionId
@@ -544,7 +607,7 @@ export class TwitchTokenStore {
             new Map<string, KnownAccessRevocationReceipt>();
 
         if (
-            parsed.version === 4
+            (parsed.version === 4 || parsed.version === 5)
                 ? !Array.isArray(parsed.revocationReceipts)
                 : parsed.revocationReceipts !== undefined
         ) {
@@ -966,6 +1029,146 @@ export class TwitchTokenStore {
         return pending.subscriptionId ?? null;
     }
 
+    getKnownAccessRevocationProgress(
+        twitchUserId: string,
+        authorizationId: string
+    ): {
+        knownAccessTokens: number;
+        revokedAccessTokens: number;
+        knownSubscriptionPresent: boolean;
+        knownSubscriptionDeleted: boolean;
+    } | null {
+
+        this.requireLoaded();
+
+        const pending =
+            this.pendingRevocations.get(twitchUserId);
+
+        if (
+            !pending ||
+            pending.record.authorizationId !== authorizationId
+        ) {
+            return null;
+        }
+
+        const records = [
+            pending.record,
+            ...(pending.relatedRecords ?? [])
+        ];
+
+        return {
+            knownAccessTokens: new Set(
+                records.map(record => record.accessToken)
+            ).size,
+
+            revokedAccessTokens:
+                pending.progress?.revokedAccessTokens ?? 0,
+
+            knownSubscriptionPresent:
+                pending.subscriptionId !== undefined,
+
+            knownSubscriptionDeleted:
+                pending.progress?.subscriptionDeleted ?? false
+        };
+    }
+
+    async checkpointKnownAccessRevocation(
+        twitchUserId: string,
+        authorizationId: string,
+        step: "subscription" | "access-token",
+        expectedIndex?: number
+    ): Promise<void> {
+
+        this.requireLoaded();
+
+        return this.enqueue(async () => {
+
+            const pending =
+                this.pendingRevocations.get(twitchUserId);
+
+            if (
+                !pending ||
+                pending.record.authorizationId !== authorizationId
+            ) {
+                throw new Error(
+                    "Revocation checkpoint identity mismatch."
+                );
+            }
+
+            const records = [
+                pending.record,
+                ...(pending.relatedRecords ?? [])
+            ];
+
+            const count = new Set(
+                records.map(record => record.accessToken)
+            ).size;
+
+            const progress = {
+
+                subscriptionDeleted:
+                    pending.progress?.subscriptionDeleted ?? false,
+
+                revokedAccessTokens:
+                    pending.progress?.revokedAccessTokens ?? 0
+            };
+
+            if (step === "subscription") {
+
+                if (
+                    expectedIndex !== undefined ||
+                    !pending.subscriptionId ||
+                    progress.subscriptionDeleted ||
+                    progress.revokedAccessTokens !== 0
+                ) {
+                    throw new Error(
+                        "Invalid subscription checkpoint."
+                    );
+                }
+
+                progress.subscriptionDeleted = true;
+
+            } else if (step === "access-token") {
+
+                if (
+                    !Number.isSafeInteger(expectedIndex) ||
+                    expectedIndex !== progress.revokedAccessTokens ||
+                    progress.revokedAccessTokens >= count ||
+                    (
+                        pending.subscriptionId !== undefined &&
+                        !progress.subscriptionDeleted
+                    )
+                ) {
+                    throw new Error(
+                        "Invalid access-token checkpoint."
+                    );
+                }
+
+                progress.revokedAccessTokens++;
+
+            } else {
+
+                throw new Error(
+                    "Unknown revocation checkpoint step."
+                );
+            }
+
+            const next =
+                new Map(this.pendingRevocations);
+
+            next.set(twitchUserId, {
+                ...pending,
+                progress
+            });
+
+            // Publish progress only after the actual
+            // encrypted file replacement succeeds.
+            await this.persist(this.records, next);
+
+            this.pendingRevocations = next;
+        });
+    }
+
     listKnownAccessRevocationReceipts():
         KnownAccessRevocationReceipt[] {
 
@@ -1014,6 +1217,17 @@ export class TwitchTokenStore {
             const knownAccessTokens = new Set(
                 records.map(record => record.accessToken)
             ).size;
+
+            if (
+                pending.progress?.revokedAccessTokens !==
+                    knownAccessTokens ||
+                (
+                    pending.subscriptionId !== undefined &&
+                    !pending.progress?.subscriptionDeleted
+                )
+            ) {
+                return false;
+            }
 
             const receipt: KnownAccessRevocationReceipt = {
                 twitchUserId,
@@ -1190,7 +1404,14 @@ export class TwitchTokenStore {
         revocationReceipts = this.revocationReceipts
     ): Promise<void> {
 
+        const requiresVersion5 =
+            [...pendingRevocations.values()]
+                .some(item =>
+                    item.progress !== undefined
+                );
+
         const requiresVersion4 =
+            requiresVersion5 ||
             revocationReceipts.size > 0 ||
             [...pendingRevocations.values()]
                 .some(item =>
@@ -1201,7 +1422,7 @@ export class TwitchTokenStore {
             requiresVersion4
 
                 ? {
-                    version: 4,
+                    version: requiresVersion5 ? 5 : 4,
                     records: [...records.values()],
 
                     pendingRevocations: [

@@ -659,6 +659,9 @@ export class EventSubSubscriptionManager {
         );
     }
 
+    private readonly revocationRecoveries =
+        new Set<string>();
+
     async disconnectChatAuthorization(
         twitchUserId: string
     ): Promise<void> {
@@ -666,6 +669,12 @@ export class EventSubSubscriptionManager {
 
         if (!/^[0-9]+$/.test(twitchUserId)) {
             throw new Error("Invalid Twitch user ID.");
+        }
+
+        if (this.revocationRecoveries.has(twitchUserId)) {
+            throw new Error(
+                "Explicit revocation recovery already in progress."
+            );
         }
 
         const pending = this.disconnectOperations.get(twitchUserId);
@@ -708,9 +717,6 @@ export class EventSubSubscriptionManager {
             : null;
 
         if (!streamerId || !original) {
-
-            // Absence of active credentials does not
-            // establish successful external revocation.
             throw new Error(
                 "Twitch authorization could not be verified."
             );
@@ -731,31 +737,26 @@ export class EventSubSubscriptionManager {
             original.authorizationId
         );
 
-        // No external destructive request is executed
-        // before the exact grant is durably quarantined.
-        const quarantined =
-            await this.lifecycle.quarantineForRevocation(
-                twitchUserId,
-                original.authorizationId,
-
-                original.authorizationId === undefined
-                    ? original
-                    : undefined,
-
-                subscriptionId
-            );
-
-        if (!quarantined) {
-            throw new Error(
-                "Twitch authorization quarantine failed."
-            );
-        }
-
         try {
 
-            // In-flight registrations must settle.
-            // Their normal stale-session cleanup may
-            // remove newly created subscriptions.
+            const quarantined =
+                await this.lifecycle.quarantineForRevocation(
+                    twitchUserId,
+                    original.authorizationId,
+
+                    original.authorizationId === undefined
+                        ? original
+                        : undefined,
+
+                    subscriptionId
+                );
+
+            if (!quarantined) {
+                throw new Error(
+                    "Twitch authorization quarantine failed."
+                );
+            }
+
             await this.waitForAccountOperations(streamerId);
 
             this.requireOpen();
@@ -779,82 +780,222 @@ export class EventSubSubscriptionManager {
                 );
             }
 
-            const credentials =
-                this.options.tokens.readQuarantinedCredentials(
-                    twitchUserId,
-                    pending.authorizationId
-                );
-
-            if (!credentials?.length) {
-                throw new Error(
-                    "Quarantined credentials unavailable."
-                );
-            }
-
-            const knownSubscription =
-                this.options.tokens.getQuarantinedSubscriptionId(
-                    twitchUserId,
-                    pending.authorizationId
-                );
-
-            if (knownSubscription) {
-
-                // Use the most recently persisted
-                // credential without refreshing it.
-                await this.deleteSubscription(
-                    knownSubscription,
-                    credentials[0],
-                    false
-                );
-            }
-
-            const accessTokens = new Set(
-                credentials.map(record => record.accessToken)
+            await this.performKnownAccessCleanup(
+                twitchUserId,
+                pending.authorizationId
             );
-
-            for (const token of accessTokens) {
-
-                this.requireOpen();
-
-                await this.options.oauth.revokeToken(token);
-            }
-
-            this.requireOpen();
-
-            if (
-                !await this.options.tokens
-                    .completeKnownAccessRevocation(
-                        twitchUserId,
-                        pending.authorizationId
-                    )
-            ) {
-                throw new Error(
-                    "Revocation completion could not be persisted."
-                );
-            }
 
         } catch {
 
-            // Do not discard the quarantine or expose
-            // upstream error bodies and credentials.
             throw new Error(
                 "Twitch chat authorization cleanup was incomplete; recovery required."
             );
 
         } finally {
 
-            // Never remove a registration belonging to
-            // an independently established newer grant.
-            const current =
-                this.options.tokens.get(streamerId);
-
-            if (!current) {
-
+            if (!this.options.tokens.get(streamerId)) {
                 this.registrations.delete(streamerId);
                 this.sessionIds.delete(streamerId);
             }
 
             this.disconnectingGrants.delete(twitchUserId);
+        }
+    }
+
+    // Internal Bridge recovery entrypoint.
+    // The future authenticated Gateway protocol must
+    // enforce the operator's preview and confirmation.
+    async resumeKnownAccessRevocation(
+        twitchUserId: string,
+        authorizationId: string,
+        confirmation: string
+    ): Promise<void> {
+
+        this.requireOpen();
+
+        if (
+            !/^[1-9][0-9]{0,31}$/.test(twitchUserId) ||
+            typeof authorizationId !== "string" ||
+            !authorizationId.trim() ||
+            confirmation !==
+                `resume ${twitchUserId} ${authorizationId}`
+        ) {
+            throw new Error(
+                "Explicit revocation recovery confirmation required."
+            );
+        }
+
+        if (this.disconnectOperations.has(twitchUserId)) {
+            throw new Error(
+                "Twitch revocation operation already in progress."
+            );
+        }
+
+        const pending =
+            this.options.tokens.getPendingRevocation(
+                twitchUserId
+            );
+
+        if (
+            !pending ||
+            pending.authorizationId !== authorizationId
+        ) {
+            throw new Error(
+                "Pending authorization identity mismatch."
+            );
+        }
+
+        if (
+            this.options.tokens.get(pending.streamerId) ||
+            this.options.tokens.listStreamerIds().some(id =>
+                this.options.tokens.get(id)?.twitchUserId ===
+                    twitchUserId
+            )
+        ) {
+            throw new Error(
+                "Active authorization conflicts with revocation recovery."
+            );
+        }
+
+        this.revocationRecoveries.add(twitchUserId);
+
+        const operation =
+            this.performKnownAccessCleanup(
+                twitchUserId,
+                authorizationId
+            );
+
+        this.disconnectOperations.set(
+            twitchUserId,
+            operation
+        );
+
+        try {
+
+            await operation;
+
+        } catch {
+
+            throw new Error(
+                "Twitch chat authorization cleanup was incomplete; recovery required."
+            );
+
+        } finally {
+
+            this.revocationRecoveries.delete(twitchUserId);
+
+            if (
+                this.disconnectOperations.get(twitchUserId) ===
+                    operation
+            ) {
+                this.disconnectOperations.delete(twitchUserId);
+            }
+        }
+    }
+
+    private async performKnownAccessCleanup(
+        twitchUserId: string,
+        authorizationId: string
+    ): Promise<void> {
+
+        this.requireOpen();
+
+        const credentials =
+            this.options.tokens.readQuarantinedCredentials(
+                twitchUserId,
+                authorizationId
+            );
+
+        const progress =
+            this.options.tokens.getKnownAccessRevocationProgress(
+                twitchUserId,
+                authorizationId
+            );
+
+        if (!credentials?.length || !progress) {
+            throw new Error(
+                "Quarantined authorization unavailable."
+            );
+        }
+
+        // Stable ordering from the immutable encrypted
+        // quarantine records. Only the successful prefix
+        // is stored as progress, never a token value.
+        const accessTokens = [
+            ...new Set(
+                credentials.map(record => record.accessToken)
+            )
+        ];
+
+        if (
+            accessTokens.length !== progress.knownAccessTokens ||
+            progress.revokedAccessTokens > accessTokens.length
+        ) {
+            throw new Error(
+                "Revocation progress does not match credentials."
+            );
+        }
+
+        const subscriptionId =
+            this.options.tokens.getQuarantinedSubscriptionId(
+                twitchUserId,
+                authorizationId
+            );
+
+        if (
+            subscriptionId &&
+            !progress.knownSubscriptionDeleted
+        ) {
+
+            await this.deleteSubscription(
+                subscriptionId,
+                credentials[0],
+                false
+            );
+
+            await this.options.tokens
+                .checkpointKnownAccessRevocation(
+                    twitchUserId,
+                    authorizationId,
+                    "subscription"
+                );
+        }
+
+        for (
+            let index = progress.revokedAccessTokens;
+            index < accessTokens.length;
+            index++
+        ) {
+
+            this.requireOpen();
+
+            await this.options.oauth.revokeToken(
+                accessTokens[index]
+            );
+
+            // A successful HTTP result is checkpointed
+            // before starting another external request.
+            await this.options.tokens
+                .checkpointKnownAccessRevocation(
+                    twitchUserId,
+                    authorizationId,
+                    "access-token",
+                    index
+                );
+        }
+
+        this.requireOpen();
+
+        if (
+            !await this.options.tokens
+                .completeKnownAccessRevocation(
+                    twitchUserId,
+                    authorizationId
+                )
+        ) {
+            throw new Error(
+                "Revocation completion could not be persisted."
+            );
         }
     }
 

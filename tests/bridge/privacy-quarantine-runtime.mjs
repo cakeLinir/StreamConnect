@@ -1840,3 +1840,609 @@ test(
         );
     }
 );
+
+function resumeConfirmation(record) {
+
+    return `resume ${record.twitchUserId} ${record.authorizationId}`;
+}
+
+function resumeGrant(f, record = f.first) {
+
+    return f.manager.resumeKnownAccessRevocation(
+        record.twitchUserId,
+        record.authorizationId,
+        resumeConfirmation(record)
+    );
+}
+
+test(
+    "Partial token revocation resumes only the uncheckpointed token after restart",
+    { timeout: 10000 },
+    async t => {
+
+        const stagedAccess =
+            "fixture-recovery-staged-access";
+
+        const stagedRefresh =
+            "fixture-recovery-staged-refresh";
+
+        const revoked = [];
+
+        let allowSecond = false;
+
+        const f = await fixture(
+            t,
+            async (url, request) => {
+
+                if (url.endsWith("/validate")) {
+
+                    return Response.json({}, {
+                        status:
+                            request.headers.Authorization ===
+                                `OAuth ${stagedAccess}`
+                                ? 403
+                                : 401
+                    });
+                }
+
+                if (url.endsWith("/token")) {
+
+                    return issuedResponse(
+                        stagedAccess,
+                        stagedRefresh
+                    );
+                }
+
+                assert.ok(url.endsWith("/revoke"));
+
+                const token =
+                    new URLSearchParams(request.body)
+                        .get("token");
+
+                revoked.push(token);
+
+                if (
+                    revoked.length === 2 &&
+                    !allowSecond
+                ) {
+                    return Response.json({}, {
+                        status: 503
+                    });
+                }
+
+                return new Response(null, {
+                    status: 200
+                });
+            }
+        );
+
+        await assert.rejects(
+            f.lifecycle.getToken(f.first.streamerId),
+            { httpStatus: 403 }
+        );
+
+        await assert.rejects(
+            f.manager.disconnectChatAuthorization("10001"),
+            /cleanup was incomplete/
+        );
+
+        assert.equal(revoked.length, 2);
+
+        const progress =
+            f.tokens.getKnownAccessRevocationProgress(
+                "10001",
+                f.first.authorizationId
+            );
+
+        assert.deepEqual(progress, {
+            knownAccessTokens: 2,
+            revokedAccessTokens: 1,
+            knownSubscriptionPresent: false,
+            knownSubscriptionDeleted: false
+        });
+
+        const stored =
+            await f.inspectEncryptedDatabase();
+
+        assert.equal(stored.version, 5);
+
+        assert.equal(
+            stored.pendingRevocations[0]
+                .progress.revokedAccessTokens,
+            1
+        );
+
+        await f.restart();
+
+        assert.deepEqual(
+            f.tokens.getKnownAccessRevocationProgress(
+                "10001",
+                f.first.authorizationId
+            ),
+            progress
+        );
+
+        const failedToken = revoked[1];
+
+        allowSecond = true;
+
+        await resumeGrant(f);
+
+        assert.equal(revoked.length, 3);
+
+        assert.equal(
+            revoked[2],
+            failedToken
+        );
+
+        assert.notEqual(
+            revoked[2],
+            revoked[0]
+        );
+
+        await f.restart();
+
+        assert.equal(
+            f.tokens.getPendingRevocation("10001"),
+            null
+        );
+
+        const receipts =
+            f.tokens.listKnownAccessRevocationReceipts();
+
+        assert.equal(receipts.length, 1);
+        assert.equal(receipts[0].knownAccessTokens, 2);
+
+        assert.deepEqual(
+            f.tokens.get(f.second.streamerId),
+            f.second
+        );
+    }
+);
+
+test(
+    "Recovery never repeats a successfully checkpointed subscription deletion",
+    { timeout: 10000 },
+    async t => {
+
+        let allowRevoke = false;
+        let revokeRequests = 0;
+
+        const subscriptionRequests = [];
+
+        const f = await fixture(
+            t,
+
+            async url => {
+
+                if (url.endsWith("/validate")) {
+
+                    return validatedResponse(
+                        "10001",
+                        "first"
+                    );
+                }
+
+                assert.ok(url.endsWith("/revoke"));
+
+                revokeRequests++;
+
+                return allowRevoke
+
+                    ? new Response(null, {
+                        status: 200
+                    })
+
+                    : Response.json({}, {
+                        status: 503
+                    });
+            },
+
+            async (_url, request) => {
+
+                subscriptionRequests.push(
+                    request.method
+                );
+
+                if (request.method === "POST") {
+
+                    return Response.json({
+                        data: [{
+                            id: "fixture-checkpoint-subscription",
+                            status: "enabled",
+                            type: "channel.chat.message",
+                            version: "1"
+                        }]
+                    }, { status: 202 });
+                }
+
+                assert.equal(request.method, "DELETE");
+
+                return new Response(null, {
+                    status: 204
+                });
+            }
+        );
+
+        await f.manager.registerStreamer(
+            f.first.streamerId,
+            "fixture-session"
+        );
+
+        await assert.rejects(
+            f.manager.disconnectChatAuthorization("10001"),
+            /cleanup was incomplete/
+        );
+
+        await f.restart();
+
+        assert.deepEqual(
+            f.tokens.getKnownAccessRevocationProgress(
+                "10001",
+                f.first.authorizationId
+            ),
+            {
+                knownAccessTokens: 1,
+                revokedAccessTokens: 0,
+                knownSubscriptionPresent: true,
+                knownSubscriptionDeleted: true
+            }
+        );
+
+        allowRevoke = true;
+
+        await resumeGrant(f);
+
+        assert.deepEqual(
+            subscriptionRequests,
+            ["POST", "DELETE"]
+        );
+
+        assert.equal(revokeRequests, 2);
+
+        assert.equal(
+            f.tokens.listKnownAccessRevocationReceipts()[0]
+                .knownSubscriptionDeleted,
+            true
+        );
+    }
+);
+
+test(
+    "Recovery rejects wrong confirmation and identity and serializes concurrent execution",
+    { timeout: 10000 },
+    async t => {
+
+        const entered = Promise.withResolvers();
+        const release = Promise.withResolvers();
+
+        let requests = 0;
+
+        const f = await fixture(
+            t,
+            async url => {
+
+                assert.ok(url.endsWith("/revoke"));
+
+                requests++;
+
+                if (requests === 1) {
+
+                    return Response.json({}, {
+                        status: 503
+                    });
+                }
+
+                entered.resolve();
+
+                await release.promise;
+
+                return new Response(null, {
+                    status: 200
+                });
+            }
+        );
+
+        await assert.rejects(
+            f.manager.disconnectChatAuthorization("10001"),
+            /cleanup was incomplete/
+        );
+
+        await f.restart();
+
+        await assert.rejects(
+
+            f.manager.resumeKnownAccessRevocation(
+                "10001",
+                f.first.authorizationId,
+                "wrong-confirmation"
+            ),
+
+            /confirmation required/
+        );
+
+        const incorrectId = randomUUID();
+
+        await assert.rejects(
+
+            f.manager.resumeKnownAccessRevocation(
+                "10001",
+                incorrectId,
+                `resume 10001 ${incorrectId}`
+            ),
+
+            /identity mismatch/
+        );
+
+        await assert.rejects(
+
+            f.manager.resumeKnownAccessRevocation(
+                "10002",
+                f.first.authorizationId,
+                `resume 10002 ${f.first.authorizationId}`
+            ),
+
+            /identity mismatch/
+        );
+
+        assert.equal(requests, 1);
+
+        const recovering = resumeGrant(f);
+
+        void recovering.catch(() => undefined);
+
+        try {
+
+            await Promise.race([
+                entered.promise,
+
+                recovering.then(() => {
+                    throw new Error(
+                        "Recovery exited unexpectedly."
+                    );
+                })
+            ]);
+
+            await assert.rejects(
+                resumeGrant(f),
+                /operation already in progress/
+            );
+
+            await assert.rejects(
+                f.manager.disconnectChatAuthorization("10001"),
+                /recovery already in progress/
+            );
+
+            assert.equal(requests, 2);
+
+        } finally {
+
+            release.resolve();
+
+            await recovering;
+        }
+
+        const replacement = grant(
+            f.first.streamerId,
+            f.first.twitchUserId
+        );
+
+        await f.tokens.save(replacement);
+
+        await assert.rejects(
+            resumeGrant(f),
+            /identity mismatch/
+        );
+
+        assert.deepEqual(
+            f.tokens.get(f.first.streamerId),
+            replacement
+        );
+
+        assert.equal(requests, 2);
+    }
+);
+
+test(
+    "Recovery resumes an unfinished subscription cleanup without refreshing credentials",
+    { timeout: 10000 },
+    async t => {
+
+        let allowDelete = false;
+
+        const requests = [];
+        const subscriptions = [];
+
+        const f = await fixture(
+            t,
+
+            async url => {
+
+                requests.push(url);
+
+                if (url.endsWith("/validate")) {
+
+                    return validatedResponse(
+                        "10001",
+                        "first"
+                    );
+                }
+
+                assert.ok(url.endsWith("/revoke"));
+
+                return new Response(null, {
+                    status: 200
+                });
+            },
+
+            async (_url, request) => {
+
+                subscriptions.push(
+                    request.method
+                );
+
+                if (request.method === "POST") {
+
+                    return Response.json({
+                        data: [{
+                            id: "fixture-retry-subscription",
+                            status: "enabled",
+                            type: "channel.chat.message",
+                            version: "1"
+                        }]
+                    }, { status: 202 });
+                }
+
+                assert.equal(request.method, "DELETE");
+
+                return allowDelete
+
+                    ? new Response(null, {
+                        status: 204
+                    })
+
+                    : Response.json({}, {
+                        status: 503
+                    });
+            }
+        );
+
+        await f.manager.registerStreamer(
+            f.first.streamerId,
+            "fixture-session"
+        );
+
+        await assert.rejects(
+            f.manager.disconnectChatAuthorization("10001"),
+            /cleanup was incomplete/
+        );
+
+        await f.restart();
+
+        assert.deepEqual(
+            f.tokens.getKnownAccessRevocationProgress(
+                "10001",
+                f.first.authorizationId
+            ),
+            {
+                knownAccessTokens: 1,
+                revokedAccessTokens: 0,
+                knownSubscriptionPresent: true,
+                knownSubscriptionDeleted: false
+            }
+        );
+
+        allowDelete = true;
+
+        await resumeGrant(f);
+
+        assert.deepEqual(
+            subscriptions,
+            ["POST", "DELETE", "DELETE"]
+        );
+
+        assert.equal(
+            requests.some(url =>
+                url.endsWith("/token")
+            ),
+            false
+        );
+
+        assert.equal(
+            requests.filter(url =>
+                url.endsWith("/revoke")
+            ).length,
+            1
+        );
+
+        assert.equal(
+            f.tokens.listKnownAccessRevocationReceipts().length,
+            1
+        );
+    }
+);
+
+test(
+    "Store refuses premature completion and invalid checkpoint ordering",
+    async t => {
+
+        const f = await fixture(t);
+
+        assert.equal(
+
+            await f.tokens.quarantine(
+                f.first,
+                [],
+                {
+                    subscriptionId:
+                        "fixture-unfinished-subscription"
+                }
+            ),
+
+            true
+        );
+
+        assert.equal(
+
+            await f.tokens.completeKnownAccessRevocation(
+                "10001",
+                f.first.authorizationId
+            ),
+
+            false
+        );
+
+        await assert.rejects(
+
+            f.tokens.checkpointKnownAccessRevocation(
+                "10001",
+                f.first.authorizationId,
+                "access-token",
+                0
+            ),
+
+            /Invalid access-token checkpoint/
+        );
+
+        await assert.rejects(
+
+            f.tokens.checkpointKnownAccessRevocation(
+                "10001",
+                randomUUID(),
+                "subscription"
+            ),
+
+            /identity mismatch/
+        );
+
+        await f.restart();
+
+        assert.equal(
+            f.tokens.listKnownAccessRevocationReceipts().length,
+            0
+        );
+
+        assert.deepEqual(
+            f.tokens.getKnownAccessRevocationProgress(
+                "10001",
+                f.first.authorizationId
+            ),
+            {
+                knownAccessTokens: 1,
+                revokedAccessTokens: 0,
+                knownSubscriptionPresent: true,
+                knownSubscriptionDeleted: false
+            }
+        );
+
+        assert.deepEqual(
+            f.tokens.readQuarantinedCredentials(
+                "10001",
+                f.first.authorizationId
+            ),
+            [f.first]
+        );
+
+        assert.equal(f.requests(), 0);
+    }
+);
