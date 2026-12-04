@@ -109,6 +109,83 @@ async function main() {
 
     if (
         args.length === 2 &&
+        args[0] === "remote-status" &&
+        validOperationId(args[1])
+    ) {
+
+        const operationId = args[1];
+
+        const response = await request(
+            "/admin/privacy/remote-status",
+            { operationId },
+            getSecret()
+        );
+
+        const result = response.result;
+
+        if (
+            response.status !== 200 ||
+            result.operationId !== operationId ||
+            result.state !== "verification-required" ||
+            result.localReceiptVerified !== true ||
+            result.localRemovalPresent !== true ||
+            typeof result.bridgeAvailable !== "boolean" ||
+            result.externalRevocationVerified !== false
+        ) {
+            throw new Error(
+                "Remote status could not be verified."
+            );
+        }
+
+        const validStatus = result.bridgeAvailable
+            ? (
+                typeof result.authorized === "boolean" &&
+                typeof result.eventSubConnected === "boolean"
+            )
+            : (
+                result.authorized === null &&
+                result.eventSubConnected === null
+            );
+
+        if (!validStatus) {
+            throw new Error("Invalid Bridge status response.");
+        }
+
+        console.log(JSON.stringify({
+            operationId,
+            state: result.state,
+            localReceiptVerified: true,
+            localRemovalPresent: true,
+
+            bridgeAvailable: result.bridgeAvailable,
+            authorized: result.authorized,
+            eventSubConnected: result.eventSubConnected,
+
+            externalRevocationVerified: false,
+            retryPerformed: false,
+            journalModified: false
+        }, null, 2));
+
+        if (!result.bridgeAvailable) {
+
+            console.log("PRIVACY_BRIDGE_STATUS_UNAVAILABLE");
+
+        } else {
+
+            console.log("PRIVACY_BRIDGE_STATUS_OBSERVED");
+        }
+
+        console.log("EXTERNAL_REVOCATION_NOT_VERIFIED");
+
+        // Exit code 2 means the requested privacy operation
+        // still needs external verification.
+        process.exitCode = 2;
+
+        return;
+    }
+
+    if (
+        args.length === 2 &&
         args[0] === "reconcile" &&
         validOperationId(args[1])
     ) {
@@ -285,7 +362,7 @@ async function main() {
         !/^[1-9][0-9]{0,31}$/.test(args[1])
     ) {
         throw new Error(
-            "Usage: privacy-operator.mjs ACTION TWITCH_USER_ID or status OPERATION_ID or reconcile OPERATION_ID"
+            "Usage: privacy-operator.mjs ACTION TWITCH_USER_ID or status OPERATION_ID or reconcile OPERATION_ID or remote-status OPERATION_ID"
         );
     }
 

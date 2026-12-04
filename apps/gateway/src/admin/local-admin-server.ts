@@ -19,6 +19,15 @@ export interface LocalAdminOptions {
 
     privacyReceipt?: PrivacyReceiptReader;
 
+    privacyRemoteStatus?: (
+        twitchUserId: string
+    ) => Promise<{
+        localRemovalPresent: boolean;
+        authorized: boolean | null;
+        eventSubConnected: boolean | null;
+        bridgeAvailable: boolean;
+    }>;
+
     privacyPreview?: (
         action: OperatorPrivacyAction,
         twitchUserId: string
@@ -123,7 +132,8 @@ export async function startLocalAdminServer(options: LocalAdminOptions) {
                 "/admin/privacy",
                 "/admin/privacy/status",
                 "/admin/privacy/preview",
-                "/admin/privacy/reconcile"
+                "/admin/privacy/reconcile",
+                "/admin/privacy/remote-status"
             ]
             : [
                 "/admin/grant",
@@ -172,6 +182,123 @@ export async function startLocalAdminServer(options: LocalAdminOptions) {
                 return;
             }
             const body = data as Record<string, unknown>;
+
+            if (
+                journal &&
+                req.url === "/admin/privacy/remote-status"
+            ) {
+
+                const operationId = body.operationId;
+
+                if (
+                    Object.keys(body).length !== 1 ||
+                    !isOperationId(operationId)
+                ) {
+                    reply(res, 400, {
+                        error: "INVALID_OPERATION_ID"
+                    });
+                    return;
+                }
+
+                const operation = journal.read(operationId);
+
+                if (!operation) {
+                    reply(res, 404, {
+                        error: "OPERATION_NOT_FOUND"
+                    });
+                    return;
+                }
+
+                if (
+                    operation.action !== "remove-channel" ||
+                    operation.state !== "verification-required" ||
+                    typeof operation.twitchUserId !== "string"
+                ) {
+                    reply(res, 409, {
+                        error: "REMOTE_REVIEW_NOT_APPLICABLE",
+                        operationId
+                    });
+                    return;
+                }
+
+                if (
+                    !options.privacyReceipt ||
+                    !options.privacyRemoteStatus
+                ) {
+                    reply(res, 503, {
+                        error: "REMOTE_STATUS_UNAVAILABLE",
+                        operationId
+                    });
+                    return;
+                }
+
+                const receipt =
+                    options.privacyReceipt(operationId);
+
+                if (
+                    !receipt ||
+                    receipt.operationId !== operationId ||
+                    receipt.action !== operation.action ||
+                    receipt.twitchUserId !== operation.twitchUserId ||
+                    !Number.isSafeInteger(receipt.deletedMessages) ||
+                    receipt.deletedMessages < 0 ||
+                    receipt.deletedMessages !== operation.deletedMessages
+                ) {
+                    reply(res, 409, {
+                        error: "LOCAL_RECEIPT_NOT_VERIFIED",
+                        operationId
+                    });
+                    return;
+                }
+
+                const status = await options.privacyRemoteStatus(
+                    operation.twitchUserId
+                );
+
+                if (!status.localRemovalPresent) {
+                    reply(res, 409, {
+                        error: "LOCAL_REMOVAL_MARKER_MISSING",
+                        operationId
+                    });
+                    return;
+                }
+
+                const current = journal.read(operationId);
+
+                if (
+                    !current ||
+                    current.state !== operation.state ||
+                    current.twitchUserId !== operation.twitchUserId
+                ) {
+                    reply(res, 409, {
+                        error: "OPERATION_STATE_CHANGED",
+                        operationId
+                    });
+                    return;
+                }
+
+                reply(res, 200, {
+                    operationId,
+                    action: operation.action,
+                    twitchUserId: operation.twitchUserId,
+                    state: operation.state,
+
+                    localReceiptVerified: true,
+                    localRemovalPresent: true,
+
+                    bridgeAvailable: status.bridgeAvailable,
+                    authorized: status.authorized,
+                    eventSubConnected: status.eventSubConnected,
+
+                    externalRevocationVerified: false,
+                    retryPerformed: false,
+                    journalModified: false,
+
+                    observedAtUtc: new Date().toISOString()
+                });
+
+                return;
+            }
 
             if (
                 journal &&

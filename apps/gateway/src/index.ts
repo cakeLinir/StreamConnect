@@ -524,6 +524,64 @@ async function main(): Promise<void> {
                     return messages.readPrivacyReceipt(operationId);
                 },
 
+                async privacyRemoteStatus(twitchUserId) {
+
+                    const localRemovalPresent =
+                        messages.isChannelRemoved(twitchUserId);
+
+                    if (!localRemovalPresent) {
+                        return {
+                            localRemovalPresent: false,
+                            bridgeAvailable: false,
+                            authorized: null,
+                            eventSubConnected: null
+                        };
+                    }
+
+                    try {
+
+                        const status =
+                            await runtimeBridge.getChatConnectionStatus(
+                                twitchUserId
+                            );
+
+                        if (
+                            typeof status.authorized !== "boolean" ||
+                            typeof status.eventSubConnected !== "boolean"
+                        ) {
+                            throw new Error(
+                                "Invalid Bridge status."
+                            );
+                        }
+
+                        return {
+                            localRemovalPresent:
+                                messages.isChannelRemoved(twitchUserId),
+
+                            bridgeAvailable: true,
+
+                            authorized:
+                                status.authorized,
+
+                            eventSubConnected:
+                                status.eventSubConnected
+                        };
+
+                    } catch {
+
+                        return {
+                            localRemovalPresent:
+                                messages.isChannelRemoved(twitchUserId),
+
+                            bridgeAvailable: false,
+
+                            authorized: null,
+
+                            eventSubConnected: null
+                        };
+                    }
+                },
+
                 async applyPrivacyAction(
                     action,
                     twitchUserId,
