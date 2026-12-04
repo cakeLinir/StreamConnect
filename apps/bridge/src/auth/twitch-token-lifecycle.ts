@@ -278,7 +278,9 @@ export class TwitchTokenLifecycle {
 
     quarantineForRevocation(
         twitchUserId: string,
-        authorizationId: string
+        authorizationId: string | undefined,
+        legacyRecord?: TwitchTokenRecord,
+        subscriptionId?: string
     ): Promise<boolean> {
 
         if (this.closed) {
@@ -290,19 +292,32 @@ export class TwitchTokenLifecycle {
         return this.track(
             this.performQuarantine(
                 twitchUserId,
-                authorizationId
+                authorizationId,
+                legacyRecord,
+                subscriptionId
             )
         );
     }
 
     private async performQuarantine(
         twitchUserId: string,
-        authorizationId: string
+        authorizationId: string | undefined,
+        legacyRecord?: TwitchTokenRecord,
+        subscriptionId?: string
     ): Promise<boolean> {
 
+        const legacy =
+            authorizationId === undefined &&
+            legacyRecord !== undefined &&
+            legacyRecord.authorizationId === undefined &&
+            legacyRecord.twitchUserId === twitchUserId;
+
         if (
-            typeof authorizationId !== "string" ||
-            authorizationId.trim().length === 0
+            !legacy &&
+            (
+                typeof authorizationId !== "string" ||
+                authorizationId.trim().length === 0
+            )
         ) {
             throw new Error(
                 "Identified Twitch authorization required."
@@ -330,7 +345,16 @@ export class TwitchTokenLifecycle {
 
             if (
                 !original ||
-                original.authorizationId !== authorizationId
+                original.authorizationId !== authorizationId ||
+                (
+                    legacy &&
+                    (
+                        original.streamerId !== legacyRecord!.streamerId ||
+                        original.accessToken !== legacyRecord!.accessToken ||
+                        original.refreshToken !== legacyRecord!.refreshToken ||
+                        original.updatedAt !== legacyRecord!.updatedAt
+                    )
+                )
             ) {
                 throw new Error(
                     "Twitch authorization identity changed."
@@ -394,7 +418,11 @@ export class TwitchTokenLifecycle {
             const stored =
                 await this.options.tokens.quarantine(
                     current,
-                    related
+                    related,
+                    {
+                        legacyMigration: legacy,
+                        subscriptionId
+                    }
                 );
 
             if (!stored) {

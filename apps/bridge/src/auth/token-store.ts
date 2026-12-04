@@ -2,7 +2,8 @@
 import {
     createCipheriv,
     createDecipheriv,
-    randomBytes
+    randomBytes,
+    randomUUID
 } from "node:crypto";
 
 import {
@@ -38,6 +39,16 @@ interface QuarantinedGrant {
     record: TwitchTokenRecord;
     quarantinedAt: string;
     relatedRecords?: TwitchTokenRecord[];
+    subscriptionId?: string;
+}
+
+export interface KnownAccessRevocationReceipt {
+    twitchUserId: string;
+    authorizationId: string;
+    completedAt: string;
+    knownAccessTokens: number;
+    knownSubscriptionDeleted: boolean;
+    scope: "known-access-tokens";
 }
 
 export interface PendingRevocationMetadata {
@@ -48,9 +59,10 @@ export interface PendingRevocationMetadata {
 }
 
 interface TokenDatabase {
-    version: 1 | 2 | 3;
+    version: 1 | 2 | 3 | 4;
     records: TwitchTokenRecord[];
     pendingRevocations?: QuarantinedGrant[];
+    revocationReceipts?: KnownAccessRevocationReceipt[];
 }
 
 function decodeKey(value: string): Buffer {
@@ -190,6 +202,9 @@ export class TwitchTokenStore {
     private pendingRevocations =
         new Map<string, QuarantinedGrant>();
 
+    private revocationReceipts =
+        new Map<string, KnownAccessRevocationReceipt>();
+
     private readonly revocationTransitions =
         new Set<string>();
 
@@ -260,6 +275,7 @@ export class TwitchTokenStore {
 
             this.records.clear();
             this.pendingRevocations.clear();
+            this.revocationReceipts.clear();
             throw error;
         } finally {
             this.loading = null;
@@ -367,14 +383,14 @@ export class TwitchTokenStore {
             database as Record<string, unknown>;
 
         if (
-            (parsed.version !== 1 && parsed.version !== 2 && parsed.version !== 3) ||
+            (parsed.version !== 1 && parsed.version !== 2 && parsed.version !== 3 && parsed.version !== 4) ||
             !Array.isArray(parsed.records) ||
             (
                 parsed.version === 1 &&
                 parsed.pendingRevocations !== undefined
             ) ||
             (
-                (parsed.version === 2 || parsed.version === 3) &&
+                (parsed.version === 2 || parsed.version === 3 || parsed.version === 4) &&
                 !Array.isArray(parsed.pendingRevocations)
             )
         ) {
@@ -420,7 +436,7 @@ export class TwitchTokenStore {
         const quarantined =
             new Map<string, QuarantinedGrant>();
 
-        const pending = parsed.version === 2 || parsed.version === 3
+        const pending = parsed.version === 2 || parsed.version === 3 || parsed.version === 4
             ? parsed.pendingRevocations as unknown[]
             : [];
 
@@ -465,7 +481,7 @@ export class TwitchTokenStore {
             if (item.relatedRecords !== undefined) {
 
                 if (
-                    parsed.version !== 3 ||
+                    (parsed.version !== 3 && parsed.version !== 4) ||
                     !Array.isArray(item.relatedRecords) ||
                     item.relatedRecords.length === 0 ||
                     item.relatedRecords.length > 4
@@ -493,9 +509,27 @@ export class TwitchTokenStore {
                 }
             }
 
+            if (
+                item.subscriptionId !== undefined &&
+                (
+                    parsed.version !== 4 ||
+                    typeof item.subscriptionId !== "string" ||
+                    !item.subscriptionId.trim() ||
+                    item.subscriptionId.length > 512
+                )
+            ) {
+                throw new Error(
+                    "Invalid quarantined subscription reference."
+                );
+            }
+
             quarantined.set(record.twitchUserId, {
                 record: cloneRecord(record),
                 quarantinedAt: item.quarantinedAt,
+
+                ...(typeof item.subscriptionId === "string" && {
+                    subscriptionId: item.subscriptionId
+                }),
 
                 ...(relatedRecords.length > 0 && {
                     relatedRecords
@@ -506,8 +540,87 @@ export class TwitchTokenStore {
             streamerIds.add(record.streamerId);
         }
 
+        const receipts =
+            new Map<string, KnownAccessRevocationReceipt>();
+
+        if (
+            parsed.version === 4
+                ? !Array.isArray(parsed.revocationReceipts)
+                : parsed.revocationReceipts !== undefined
+        ) {
+            throw new Error(
+                "Invalid encrypted revocation receipt inventory."
+            );
+        }
+
+        for (
+            const value of
+                (parsed.revocationReceipts as unknown[] | undefined) ?? []
+        ) {
+
+            if (
+                !value ||
+                typeof value !== "object" ||
+                Array.isArray(value)
+            ) {
+                throw new Error("Invalid revocation receipt.");
+            }
+
+            const item =
+                value as Record<string, unknown>;
+
+            if (
+                Object.keys(item).length !== 6 ||
+                typeof item.twitchUserId !== "string" ||
+                !/^[1-9][0-9]{0,31}$/.test(item.twitchUserId) ||
+                typeof item.authorizationId !== "string" ||
+                !item.authorizationId.trim() ||
+                typeof item.completedAt !== "string" ||
+                !Number.isFinite(Date.parse(item.completedAt)) ||
+                typeof item.knownAccessTokens !== "number" ||
+                !Number.isSafeInteger(item.knownAccessTokens) ||
+                item.knownAccessTokens < 1 ||
+                item.knownAccessTokens > 5 ||
+                typeof item.knownSubscriptionDeleted !== "boolean" ||
+                item.scope !== "known-access-tokens"
+            ) {
+                throw new Error("Invalid revocation receipt.");
+            }
+
+            const receipt: KnownAccessRevocationReceipt = {
+                twitchUserId: item.twitchUserId,
+                authorizationId: item.authorizationId,
+                completedAt: item.completedAt,
+                knownAccessTokens: item.knownAccessTokens,
+                knownSubscriptionDeleted: item.knownSubscriptionDeleted,
+                scope: "known-access-tokens"
+            };
+
+            const key = JSON.stringify([
+                receipt.twitchUserId,
+                receipt.authorizationId
+            ]);
+
+            if (
+                receipts.has(key) ||
+                [...loaded.values()].some(record =>
+                    record.twitchUserId === receipt.twitchUserId &&
+                    record.authorizationId === receipt.authorizationId
+                ) ||
+                quarantined.get(receipt.twitchUserId)
+                    ?.record.authorizationId === receipt.authorizationId
+            ) {
+                throw new Error(
+                    "Conflicting revocation receipt."
+                );
+            }
+
+            receipts.set(key, receipt);
+        }
+
         this.records = loaded;
         this.pendingRevocations = quarantined;
+        this.revocationReceipts = receipts;
     }
 
     private requireLoaded(): void {
@@ -678,14 +791,25 @@ export class TwitchTokenStore {
 
     async quarantine(
         expected: TwitchTokenRecord,
-        relatedRecords: TwitchTokenRecord[] = []
+        relatedRecords: TwitchTokenRecord[] = [],
+        options: {
+            legacyMigration?: boolean;
+            subscriptionId?: string;
+        } = {}
     ): Promise<boolean> {
 
         this.requireLoaded();
         validateRecord(expected);
 
         if (
-            !expected.authorizationId ||
+            (
+                !expected.authorizationId &&
+                options.legacyMigration !== true
+            ) ||
+            (
+                expected.authorizationId !== undefined &&
+                options.legacyMigration === true
+            ) ||
             !/^[1-9][0-9]{0,31}$/.test(expected.twitchUserId)
         ) {
             throw new Error(
@@ -694,6 +818,21 @@ export class TwitchTokenStore {
         }
 
         const snapshot = cloneRecord(expected);
+
+        const subscriptionId = options.subscriptionId;
+
+        if (
+            subscriptionId !== undefined &&
+            (
+                typeof subscriptionId !== "string" ||
+                !subscriptionId.trim() ||
+                subscriptionId.length > 512
+            )
+        ) {
+            throw new Error(
+                "Invalid subscription reference."
+            );
+        }
 
         if (relatedRecords.length > 4) {
             throw new Error(
@@ -761,12 +900,37 @@ export class TwitchTokenStore {
 
             next.delete(current.streamerId);
 
+            const authorizationId =
+                current.authorizationId ?? randomUUID();
+
+            const receiptKey = JSON.stringify([
+                current.twitchUserId,
+                authorizationId
+            ]);
+
+            if (this.revocationReceipts.has(receiptKey)) {
+                throw new Error(
+                    "Authorization already has a revocation receipt."
+                );
+            }
+
             pending.set(current.twitchUserId, {
-                record: cloneRecord(current),
+                record: {
+                    ...cloneRecord(current),
+                    authorizationId
+                },
+
                 quarantinedAt: new Date().toISOString(),
 
+                ...(subscriptionId !== undefined && {
+                    subscriptionId
+                }),
+
                 ...(relatedSnapshots.length > 0 && {
-                    relatedRecords: relatedSnapshots
+                    relatedRecords: relatedSnapshots.map(record => ({
+                        ...record,
+                        authorizationId
+                    }))
                 })
             });
 
@@ -777,6 +941,111 @@ export class TwitchTokenStore {
 
             this.records = next;
             this.pendingRevocations = pending;
+
+            return true;
+        });
+    }
+
+    getQuarantinedSubscriptionId(
+        twitchUserId: string,
+        authorizationId: string
+    ): string | null {
+
+        this.requireLoaded();
+
+        const pending =
+            this.pendingRevocations.get(twitchUserId);
+
+        if (
+            !pending ||
+            pending.record.authorizationId !== authorizationId
+        ) {
+            return null;
+        }
+
+        return pending.subscriptionId ?? null;
+    }
+
+    listKnownAccessRevocationReceipts():
+        KnownAccessRevocationReceipt[] {
+
+        this.requireLoaded();
+
+        return [...this.revocationReceipts.values()]
+            .map(receipt => ({ ...receipt }));
+    }
+
+    // Internal only: called after the actual disconnect
+    // executor has successfully completed its known
+    // subscription and access-token requests.
+    async completeKnownAccessRevocation(
+        twitchUserId: string,
+        authorizationId: string
+    ): Promise<boolean> {
+
+        this.requireLoaded();
+
+        return this.enqueue(async () => {
+
+            const pending =
+                this.pendingRevocations.get(twitchUserId);
+
+            if (
+                !pending ||
+                pending.record.authorizationId !== authorizationId
+            ) {
+                return false;
+            }
+
+            const key = JSON.stringify([
+                twitchUserId,
+                authorizationId
+            ]);
+
+            if (this.revocationReceipts.has(key)) {
+                return false;
+            }
+
+            const records = [
+                pending.record,
+                ...(pending.relatedRecords ?? [])
+            ];
+
+            const knownAccessTokens = new Set(
+                records.map(record => record.accessToken)
+            ).size;
+
+            const receipt: KnownAccessRevocationReceipt = {
+                twitchUserId,
+                authorizationId,
+                completedAt: new Date().toISOString(),
+                knownAccessTokens,
+
+                knownSubscriptionDeleted:
+                    pending.subscriptionId !== undefined,
+
+                scope: "known-access-tokens"
+            };
+
+            const nextPending =
+                new Map(this.pendingRevocations);
+
+            const nextReceipts =
+                new Map(this.revocationReceipts);
+
+            nextPending.delete(twitchUserId);
+            nextReceipts.set(key, receipt);
+
+            // Removing the credentials and storing the
+            // limited execution receipt is one write.
+            await this.persist(
+                this.records,
+                nextPending,
+                nextReceipts
+            );
+
+            this.pendingRevocations = nextPending;
+            this.revocationReceipts = nextReceipts;
 
             return true;
         });
@@ -905,6 +1174,7 @@ export class TwitchTokenStore {
             this.loaded = false;
             this.records.clear();
             this.pendingRevocations.clear();
+            this.revocationReceipts.clear();
 
             TwitchTokenStore.activePaths.delete(
                 this.filePath
@@ -916,11 +1186,34 @@ export class TwitchTokenStore {
 
     private async persist(
         records: Map<string, TwitchTokenRecord>,
-        pendingRevocations = this.pendingRevocations
+        pendingRevocations = this.pendingRevocations,
+        revocationReceipts = this.revocationReceipts
     ): Promise<void> {
 
+        const requiresVersion4 =
+            revocationReceipts.size > 0 ||
+            [...pendingRevocations.values()]
+                .some(item =>
+                    item.subscriptionId !== undefined
+                );
+
         const database: TokenDatabase =
-            pendingRevocations.size === 0
+            requiresVersion4
+
+                ? {
+                    version: 4,
+                    records: [...records.values()],
+
+                    pendingRevocations: [
+                        ...pendingRevocations.values()
+                    ],
+
+                    revocationReceipts: [
+                        ...revocationReceipts.values()
+                    ]
+                }
+
+                : pendingRevocations.size === 0
 
                 ? {
                     version: 1,

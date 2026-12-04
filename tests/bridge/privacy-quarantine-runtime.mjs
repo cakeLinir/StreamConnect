@@ -66,7 +66,7 @@ function grant(streamerId, twitchUserId) {
     };
 }
 
-async function fixture(t, requestHandler) {
+async function fixture(t, requestHandler, subscriptionHandler) {
 
     const directory = await mkdtemp(
         join(tmpdir(), "hkc-privacy-quarantine-")
@@ -162,7 +162,15 @@ async function fixture(t, requestHandler) {
             clientId:
                 "isolated-quarantine-test",
 
-            fetchImpl: async () => {
+            fetchImpl: async (url, request) => {
+
+                if (subscriptionHandler) {
+                    return subscriptionHandler(
+                        url,
+                        request
+                    );
+                }
+
                 throw new Error(
                     "Unexpected EventSub HTTP request."
                 );
@@ -1134,6 +1142,701 @@ test(
                 f.first.twitchUserId
             ),
             true
+        );
+    }
+);
+
+test(
+    "Actual disconnect quarantines before external requests and persists a credential-free receipt",
+    { timeout: 10000 },
+    async t => {
+
+        let f;
+        const revoked = [];
+        const subscriptions = [];
+
+        f = await fixture(
+            t,
+
+            async (url, request) => {
+
+                if (url.endsWith("/validate")) {
+                    return validatedResponse("10001", "first");
+                }
+
+                assert.ok(url.endsWith("/revoke"));
+
+                assert.equal(
+                    f.tokens.get(f.first.streamerId),
+                    null
+                );
+
+                assert.ok(
+                    f.tokens.getPendingRevocation("10001")
+                );
+
+                const body = new URLSearchParams(
+                    request.body
+                );
+
+                revoked.push(body.get("token"));
+
+                return new Response(null, {
+                    status: 200
+                });
+            },
+
+            async (url, request) => {
+
+                subscriptions.push(request.method);
+
+                if (request.method === "POST") {
+
+                    return Response.json({
+                        data: [{
+                            id: "fixture-known-subscription",
+                            status: "enabled",
+                            type: "channel.chat.message",
+                            version: "1"
+                        }]
+                    }, { status: 202 });
+                }
+
+                assert.equal(request.method, "DELETE");
+
+                assert.equal(
+                    new URL(url).searchParams.get("id"),
+                    "fixture-known-subscription"
+                );
+
+                assert.equal(
+                    f.tokens.get(f.first.streamerId),
+                    null
+                );
+
+                assert.ok(
+                    f.tokens.hasPendingRevocation("10001")
+                );
+
+                return new Response(null, {
+                    status: 204
+                });
+            }
+        );
+
+        await f.manager.registerStreamer(
+            f.first.streamerId,
+            "fixture-session"
+        );
+
+        await f.manager.disconnectChatAuthorization(
+            f.first.twitchUserId
+        );
+
+        assert.deepEqual(
+            subscriptions,
+            ["POST", "DELETE"]
+        );
+
+        assert.deepEqual(
+            revoked,
+            [f.first.accessToken]
+        );
+
+        assert.equal(
+            f.tokens.getPendingRevocation("10001"),
+            null
+        );
+
+        assert.equal(
+            f.tokens.get(f.first.streamerId),
+            null
+        );
+
+        const receipts =
+            f.tokens.listKnownAccessRevocationReceipts();
+
+        assert.equal(receipts.length, 1);
+
+        assert.equal(
+            receipts[0].authorizationId,
+            f.first.authorizationId
+        );
+
+        assert.equal(
+            receipts[0].scope,
+            "known-access-tokens"
+        );
+
+        assert.equal(
+            receipts[0].knownAccessTokens,
+            1
+        );
+
+        assert.equal(
+            receipts[0].knownSubscriptionDeleted,
+            true
+        );
+
+        const stored =
+            await f.inspectEncryptedDatabase();
+
+        assert.equal(stored.version, 4);
+
+        assert.equal(
+            stored.pendingRevocations.length,
+            0
+        );
+
+        assert.ok(
+            !JSON.stringify(stored)
+                .includes(f.first.accessToken)
+        );
+
+        assert.ok(
+            !JSON.stringify(stored)
+                .includes(f.first.refreshToken)
+        );
+
+        await f.restart();
+
+        assert.deepEqual(
+            f.tokens.listKnownAccessRevocationReceipts(),
+            receipts
+        );
+
+        assert.deepEqual(
+            f.tokens.get(f.second.streamerId),
+            f.second
+        );
+
+        await assert.rejects(
+            f.manager.disconnectChatAuthorization("10001"),
+            /authorization could not be verified/
+        );
+
+        assert.equal(revoked.length, 1);
+
+        // A subsequent independent authorization is
+        // allowed after the known-token cleanup completed.
+        const replacement = grant(
+            f.first.streamerId,
+            f.first.twitchUserId
+        );
+
+        await f.tokens.save(replacement);
+
+        await f.restart();
+
+        assert.deepEqual(
+            f.tokens.get(f.first.streamerId),
+            replacement
+        );
+
+        assert.deepEqual(
+            f.tokens.listKnownAccessRevocationReceipts(),
+            receipts
+        );
+    }
+);
+
+test(
+    "Actual failed token revocation retains quarantine across restart and blocks blind retry",
+    { timeout: 10000 },
+    async t => {
+
+        const revoked = [];
+
+        const f = await fixture(
+            t,
+            async (url, request) => {
+
+                assert.ok(url.endsWith("/revoke"));
+
+                revoked.push(
+                    new URLSearchParams(request.body)
+                        .get("token")
+                );
+
+                return Response.json(
+                    {},
+                    { status: 503 }
+                );
+            }
+        );
+
+        await assert.rejects(
+            f.manager.disconnectChatAuthorization("10001"),
+            /cleanup was incomplete/
+        );
+
+        assert.deepEqual(
+            revoked,
+            [f.first.accessToken]
+        );
+
+        assert.equal(
+            f.tokens.get(f.first.streamerId),
+            null
+        );
+
+        assert.equal(
+            f.tokens.listKnownAccessRevocationReceipts().length,
+            0
+        );
+
+        await f.restart();
+
+        assert.deepEqual(
+            f.tokens.readQuarantinedCredentials(
+                "10001",
+                f.first.authorizationId
+            ),
+            [f.first]
+        );
+
+        assert.deepEqual(
+            f.manager.getChatStatus("10001", true),
+            {
+                authorized: false,
+                eventSubConnected: false
+            }
+        );
+
+        await assert.rejects(
+            f.manager.disconnectChatAuthorization("10001"),
+            /requires explicit recovery/
+        );
+
+        assert.equal(revoked.length, 1);
+
+        assert.deepEqual(
+            f.tokens.get(f.second.streamerId),
+            f.second
+        );
+    }
+);
+
+test(
+    "Failed subscription deletion retains the known subscription and never refreshes quarantined credentials",
+    { timeout: 10000 },
+    async t => {
+
+        const requests = [];
+
+        const f = await fixture(
+            t,
+
+            async url => {
+
+                requests.push(url);
+
+                assert.ok(url.endsWith("/validate"));
+
+                return validatedResponse("10001", "first");
+            },
+
+            async (_url, request) => {
+
+                if (request.method === "POST") {
+
+                    return Response.json({
+                        data: [{
+                            id: "fixture-pending-subscription",
+                            status: "enabled",
+                            type: "channel.chat.message",
+                            version: "1"
+                        }]
+                    }, { status: 202 });
+                }
+
+                assert.equal(request.method, "DELETE");
+
+                return Response.json(
+                    {},
+                    { status: 401 }
+                );
+            }
+        );
+
+        await f.manager.registerStreamer(
+            f.first.streamerId,
+            "fixture-session"
+        );
+
+        await assert.rejects(
+            f.manager.disconnectChatAuthorization("10001"),
+            /cleanup was incomplete/
+        );
+
+        await f.restart();
+
+        assert.equal(
+            f.tokens.getQuarantinedSubscriptionId(
+                "10001",
+                f.first.authorizationId
+            ),
+            "fixture-pending-subscription"
+        );
+
+        assert.equal(
+            f.tokens.listKnownAccessRevocationReceipts().length,
+            0
+        );
+
+        assert.equal(
+            requests.some(url => url.endsWith("/token")),
+            false
+        );
+
+        assert.equal(
+            requests.some(url => url.endsWith("/revoke")),
+            false
+        );
+    }
+);
+
+test(
+    "Actual disconnect captures and revokes both known access tokens after an in-flight refresh",
+    { timeout: 10000 },
+    async t => {
+
+        const entered = Promise.withResolvers();
+        const release = Promise.withResolvers();
+
+        const rotatedAccess =
+            "fixture-disconnect-rotated-access";
+
+        const rotatedRefresh =
+            "fixture-disconnect-rotated-refresh";
+
+        const revoked = [];
+
+        const f = await fixture(
+            t,
+            async (url, request) => {
+
+                if (url.endsWith("/validate")) {
+
+                    return request.headers.Authorization ===
+                        `OAuth ${rotatedAccess}`
+
+                        ? validatedResponse("10001", "first")
+
+                        : Response.json(
+                            {},
+                            { status: 401 }
+                        );
+                }
+
+                if (url.endsWith("/token")) {
+
+                    entered.resolve();
+
+                    await release.promise;
+
+                    return issuedResponse(
+                        rotatedAccess,
+                        rotatedRefresh
+                    );
+                }
+
+                assert.ok(url.endsWith("/revoke"));
+
+                revoked.push(
+                    new URLSearchParams(request.body)
+                        .get("token")
+                );
+
+                return new Response(
+                    null,
+                    { status: 200 }
+                );
+            }
+        );
+
+        const refreshing = assert.rejects(
+            f.lifecycle.getToken(f.first.streamerId),
+            /changed during token maintenance/
+        );
+
+        await entered.promise;
+
+        const disconnecting =
+            f.manager.disconnectChatAuthorization("10001");
+
+        void disconnecting.catch(() => undefined);
+
+        try {
+
+            assert.equal(
+                f.lifecycle.isAuthorized(f.first),
+                false
+            );
+
+            assert.equal(revoked.length, 0);
+
+        } finally {
+
+            release.resolve();
+
+            await refreshing;
+            await disconnecting;
+        }
+
+        assert.deepEqual(
+            new Set(revoked),
+            new Set([
+                rotatedAccess,
+                f.first.accessToken
+            ])
+        );
+
+        assert.equal(revoked.length, 2);
+
+        await f.restart();
+
+        const receipts =
+            f.tokens.listKnownAccessRevocationReceipts();
+
+        assert.equal(receipts.length, 1);
+        assert.equal(receipts[0].knownAccessTokens, 2);
+
+        assert.equal(
+            f.tokens.getPendingRevocation("10001"),
+            null
+        );
+    }
+);
+
+test(
+    "Partial known-token revocation preserves all quarantined credentials without a success receipt",
+    { timeout: 10000 },
+    async t => {
+
+        const rotatedAccess =
+            "fixture-partial-rotated-access";
+
+        const rotatedRefresh =
+            "fixture-partial-rotated-refresh";
+
+        const revoked = [];
+
+        const f = await fixture(
+            t,
+            async (url, request) => {
+
+                if (url.endsWith("/validate")) {
+
+                    return Response.json(
+                        {},
+                        {
+                            status:
+                                request.headers.Authorization ===
+                                    `OAuth ${rotatedAccess}`
+                                    ? 403
+                                    : 401
+                        }
+                    );
+                }
+
+                if (url.endsWith("/token")) {
+
+                    return issuedResponse(
+                        rotatedAccess,
+                        rotatedRefresh
+                    );
+                }
+
+                assert.ok(url.endsWith("/revoke"));
+
+                revoked.push(
+                    new URLSearchParams(request.body)
+                        .get("token")
+                );
+
+                return revoked.length === 1
+
+                    ? new Response(
+                        null,
+                        { status: 200 }
+                    )
+
+                    : Response.json(
+                        {},
+                        { status: 503 }
+                    );
+            }
+        );
+
+        await assert.rejects(
+            f.lifecycle.getToken(f.first.streamerId),
+            { httpStatus: 403 }
+        );
+
+        await assert.rejects(
+            f.manager.disconnectChatAuthorization("10001"),
+            /cleanup was incomplete/
+        );
+
+        assert.equal(revoked.length, 2);
+
+        await f.restart();
+
+        assert.equal(
+            f.tokens.listKnownAccessRevocationReceipts().length,
+            0
+        );
+
+        const credentials =
+            f.tokens.readQuarantinedCredentials(
+                "10001",
+                f.first.authorizationId
+            );
+
+        assert.equal(credentials.length, 2);
+
+        assert.deepEqual(
+            new Set(
+                credentials.map(record => record.accessToken)
+            ),
+            new Set([
+                f.first.accessToken,
+                rotatedAccess
+            ])
+        );
+    }
+);
+
+test(
+    "Actual disconnect migrates a legacy grant atomically without exposing it as a new active authorization",
+    { timeout: 10000 },
+    async t => {
+
+        let f;
+
+        f = await fixture(
+            t,
+            async url => {
+
+                assert.ok(url.endsWith("/revoke"));
+
+                assert.equal(
+                    f.tokens.get(f.first.streamerId),
+                    null
+                );
+
+                const pending =
+                    f.tokens.getPendingRevocation("10001");
+
+                assert.match(
+                    pending.authorizationId,
+                    /^[0-9a-f-]{36}$/
+                );
+
+                return new Response(
+                    null,
+                    { status: 200 }
+                );
+            }
+        );
+
+        const legacy = { ...f.first };
+
+        delete legacy.authorizationId;
+
+        await f.tokens.save(legacy);
+
+        await f.manager.disconnectChatAuthorization("10001");
+
+        await f.restart();
+
+        const receipts =
+            f.tokens.listKnownAccessRevocationReceipts();
+
+        assert.equal(receipts.length, 1);
+
+        assert.match(
+            receipts[0].authorizationId,
+            /^[0-9a-f-]{36}$/
+        );
+
+        assert.equal(
+            receipts[0].twitchUserId,
+            "10001"
+        );
+
+        assert.equal(
+            f.tokens.get(f.first.streamerId),
+            null
+        );
+    }
+);
+
+test(
+    "A failed legacy disconnect remains quarantined under its generated authorization ID",
+    { timeout: 10000 },
+    async t => {
+
+        const f = await fixture(
+            t,
+            async url => {
+
+                assert.ok(url.endsWith("/revoke"));
+
+                return Response.json(
+                    {},
+                    { status: 503 }
+                );
+            }
+        );
+
+        const legacy = { ...f.first };
+
+        delete legacy.authorizationId;
+
+        await f.tokens.save(legacy);
+
+        await assert.rejects(
+            f.manager.disconnectChatAuthorization("10001"),
+            /cleanup was incomplete/
+        );
+
+        const metadata =
+            f.tokens.getPendingRevocation("10001");
+
+        assert.match(
+            metadata.authorizationId,
+            /^[0-9a-f-]{36}$/
+        );
+
+        await f.restart();
+
+        const credentials =
+            f.tokens.readQuarantinedCredentials(
+                "10001",
+                metadata.authorizationId
+            );
+
+        assert.equal(credentials.length, 1);
+
+        assert.deepEqual(
+            credentials[0],
+            {
+                ...legacy,
+                authorizationId:
+                    metadata.authorizationId
+            }
+        );
+
+        assert.equal(
+            f.tokens.get(f.first.streamerId),
+            null
+        );
+
+        assert.equal(
+            f.tokens.listKnownAccessRevocationReceipts().length,
+            0
         );
     }
 );

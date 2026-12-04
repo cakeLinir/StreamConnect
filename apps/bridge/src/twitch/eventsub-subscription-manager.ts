@@ -686,75 +686,175 @@ export class EventSubSubscriptionManager {
     private async performDisconnect(
         twitchUserId: string
     ): Promise<void> {
+
+        if (
+            this.options.tokens.hasPendingRevocation(
+                twitchUserId
+            )
+        ) {
+            throw new Error(
+                "Pending Twitch revocation requires explicit recovery."
+            );
+        }
+
         const streamerId =
             this.options.tokens.listStreamerIds().find(id =>
                 this.options.tokens.get(id)?.twitchUserId ===
-                twitchUserId
+                    twitchUserId
             );
 
-        if (!streamerId) {
-            for (const [id, registration] of this.registrations) {
-                if (registration.twitchUserId === twitchUserId) {
-                    this.registrations.delete(id);
-                    this.sessionIds.delete(id);
-                }
-            }
-            return;
+        const original = streamerId
+            ? this.options.tokens.get(streamerId)
+            : null;
+
+        if (!streamerId || !original) {
+
+            // Absence of active credentials does not
+            // establish successful external revocation.
+            throw new Error(
+                "Twitch authorization could not be verified."
+            );
         }
 
-        const original = this.options.tokens.get(streamerId);
-        if (!original) return;
-        this.disconnectingGrants.set(twitchUserId, original.authorizationId);
-        await this.waitForAccountOperations(streamerId);
-        this.requireOpen();
+        const registration =
+            this.registrations.get(streamerId);
 
-        const record = this.options.tokens.get(streamerId);
-        if (!record) {
-            this.registrations.delete(streamerId);
-            this.sessionIds.delete(streamerId);
-            return;
+        const subscriptionId =
+            registration?.authorizationId ===
+                original.authorizationId &&
+            registration?.twitchUserId === twitchUserId
+                ? registration.subscriptionId
+                : undefined;
+
+        this.disconnectingGrants.set(
+            twitchUserId,
+            original.authorizationId
+        );
+
+        // No external destructive request is executed
+        // before the exact grant is durably quarantined.
+        const quarantined =
+            await this.lifecycle.quarantineForRevocation(
+                twitchUserId,
+                original.authorizationId,
+
+                original.authorizationId === undefined
+                    ? original
+                    : undefined,
+
+                subscriptionId
+            );
+
+        if (!quarantined) {
+            throw new Error(
+                "Twitch authorization quarantine failed."
+            );
         }
 
-        if (record.authorizationId !== original.authorizationId) return;
-        const registration = this.registrations.get(streamerId);
-        const errors: unknown[] = [];
-        let currentRecord = record;
+        try {
 
-        if (registration) {
-            try {
-                currentRecord = await this.deleteSubscription(
-                    registration.subscriptionId,
-                    record,
-                    true
+            // In-flight registrations must settle.
+            // Their normal stale-session cleanup may
+            // remove newly created subscriptions.
+            await this.waitForAccountOperations(streamerId);
+
+            this.requireOpen();
+
+            const pending =
+                this.options.tokens.getPendingRevocation(
+                    twitchUserId
                 );
-            } catch (error) {
-                errors.push(error);
+
+            if (
+                !pending ||
+                pending.streamerId !== streamerId ||
+                (
+                    original.authorizationId !== undefined &&
+                    pending.authorizationId !==
+                        original.authorizationId
+                )
+            ) {
+                throw new Error(
+                    "Quarantined authorization identity mismatch."
+                );
             }
-        }
 
-        try {
-            await this.options.oauth.revokeToken(
-                currentRecord.accessToken
+            const credentials =
+                this.options.tokens.readQuarantinedCredentials(
+                    twitchUserId,
+                    pending.authorizationId
+                );
+
+            if (!credentials?.length) {
+                throw new Error(
+                    "Quarantined credentials unavailable."
+                );
+            }
+
+            const knownSubscription =
+                this.options.tokens.getQuarantinedSubscriptionId(
+                    twitchUserId,
+                    pending.authorizationId
+                );
+
+            if (knownSubscription) {
+
+                // Use the most recently persisted
+                // credential without refreshing it.
+                await this.deleteSubscription(
+                    knownSubscription,
+                    credentials[0],
+                    false
+                );
+            }
+
+            const accessTokens = new Set(
+                credentials.map(record => record.accessToken)
             );
-        } catch (error) {
-            errors.push(error);
-        }
 
-        try {
-            await this.lifecycle.revoke(original, "disconnected_by_user");
-        } catch (error) {
-            errors.push(error);
-        }
-        if (this.registrations.get(streamerId) === registration) {
-            this.registrations.delete(streamerId);
-            this.sessionIds.delete(streamerId);
-        }
+            for (const token of accessTokens) {
 
-        if (errors.length > 0) {
-            throw new AggregateError(
-                errors,
-                "Twitch chat authorization cleanup was incomplete."
+                this.requireOpen();
+
+                await this.options.oauth.revokeToken(token);
+            }
+
+            this.requireOpen();
+
+            if (
+                !await this.options.tokens
+                    .completeKnownAccessRevocation(
+                        twitchUserId,
+                        pending.authorizationId
+                    )
+            ) {
+                throw new Error(
+                    "Revocation completion could not be persisted."
+                );
+            }
+
+        } catch {
+
+            // Do not discard the quarantine or expose
+            // upstream error bodies and credentials.
+            throw new Error(
+                "Twitch chat authorization cleanup was incomplete; recovery required."
             );
+
+        } finally {
+
+            // Never remove a registration belonging to
+            // an independently established newer grant.
+            const current =
+                this.options.tokens.get(streamerId);
+
+            if (!current) {
+
+                this.registrations.delete(streamerId);
+                this.sessionIds.delete(streamerId);
+            }
+
+            this.disconnectingGrants.delete(twitchUserId);
         }
     }
 
@@ -884,6 +984,7 @@ export class EventSubSubscriptionManager {
         this.closePromise = (async () => {
             await Promise.allSettled([
                 ...this.registrationOperations.values(),
+                ...this.disconnectOperations.values(),
                 this.lifecycle.close()
             ]);
 
