@@ -29,3 +29,14 @@ HKC StreamConnect zeigt Twitch-Chat in einem einstellbaren HUD in 7 Days to Die.
 | Protokoll | 1 |
 
 [Installation](CLIENT-INSTALLATION.md) · [Update von Beta.3](CLIENT-UPDATE.md) · [Bekannte Einschränkungen](KNOWN-LIMITATIONS.md) · [Datenschutzentwurf](PRIVACY-DRAFT.md)
+
+
+## Nachfolgender Entwicklungsstand
+
+Die integrierte Remote-Operator-Erweiterung vom 05.12.2026
+ist separat dokumentiert:
+
+[RC6 Privacy Operator Acceptance](RC6-PRIVACY-OPERATOR-ACCEPTANCE.md).
+
+Dieser Entwicklungsstand ist kein nachträglicher Austausch
+der historischen RC.2-Pakete und keine öffentliche Freigabe.

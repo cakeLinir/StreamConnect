@@ -109,6 +109,220 @@ async function main() {
 
     if (
         args.length === 2 &&
+        args[0] === "remote-recover" &&
+        validOperationId(args[1])
+    ) {
+
+        if (!stdin.isTTY || !stdout.isTTY) {
+            throw new Error(
+                "Interactive operator terminal required."
+            );
+        }
+
+        const operationId = args[1];
+        const secret = getSecret();
+
+        async function remoteRequest(path, body) {
+
+            const response = await fetch(
+                "http://127.0.0.1:3005" + path,
+                {
+
+                    method: "POST",
+
+                    headers: {
+                        "Authorization": "Bearer " + secret,
+                        "Content-Type": "application/json",
+                        "Connection": "close"
+                    },
+
+                    body: JSON.stringify(body),
+
+                    redirect: "error",
+
+                    signal: AbortSignal.timeout(120_000)
+                }
+            );
+
+            return {
+                status: response.status,
+                result: await response.json()
+            };
+        }
+
+        const response = await remoteRequest(
+            "/admin/privacy/remote-preview",
+            { operationId }
+        );
+
+        const preview = response.result;
+
+        if (
+            response.status !== 200 ||
+            preview.operationId !== operationId ||
+            preview.externalRevocationVerified !== false
+        ) {
+            console.error(
+                "Remote recovery preview unavailable. Inspect the operation separately."
+            );
+            process.exitCode = 2;
+            return;
+        }
+
+        if (preview.receiptPersisted === true) {
+
+            console.log(JSON.stringify({
+
+                operationId,
+
+                evidence: preview.evidence,
+
+                receiptPersisted: true,
+
+                externalRevocationVerified: false
+
+            }, null, 2));
+
+            console.log(
+                "LIMITED_REMOTE_RECEIPT_ALREADY_RECORDED"
+            );
+
+            process.exitCode = 2;
+            return;
+        }
+
+        if (
+            !["start", "resume", "record"].includes(preview.mode) ||
+            !validOperationId(preview.previewId) ||
+            !/^[1-9][0-9]{0,31}$/.test(preview.twitchUserId) ||
+            !/^[A-Za-z0-9_-]{1,128}$/.test(preview.authorizationId) ||
+            !Number.isFinite(preview.expiresAt) ||
+            preview.expiresAt <= Date.now() ||
+            preview.confirmation !==
+                `remote-${preview.mode} ${operationId} ${preview.twitchUserId} ${preview.authorizationId} ${preview.previewId}`
+        ) {
+            throw new Error("Invalid remote recovery preview.");
+        }
+
+        console.log(JSON.stringify({
+
+            operationId,
+
+            twitchUserId: preview.twitchUserId,
+
+            authorizationId: preview.authorizationId,
+
+            mode: preview.mode,
+
+            evidence: preview.evidence,
+
+            expiresAt:
+                new Date(preview.expiresAt).toISOString()
+
+        }, null, 2));
+
+        console.log(
+            "\nOnly the bound original authorization may be processed."
+        );
+
+        console.log(
+            "Uncheckpointed external requests may have uncertain prior outcomes."
+        );
+
+        console.log(
+            "A limited receipt does not prove complete application revocation."
+        );
+
+        console.log(
+            "\nType the following complete confirmation:"
+        );
+
+        console.log(preview.confirmation);
+
+        const reader = createInterface({
+            input: stdin,
+            output: stdout
+        });
+
+        let entered;
+
+        try {
+
+            entered = await reader.question(
+                "Confirmation: "
+            );
+
+        } finally {
+
+            reader.close();
+        }
+
+        if (entered !== preview.confirmation) {
+            console.log(
+                "Remote recovery cancelled. No execution request sent."
+            );
+            return;
+        }
+
+        try {
+
+            const completed = await remoteRequest(
+
+                "/admin/privacy/remote-execute",
+
+                {
+                    operationId,
+                    previewId: preview.previewId,
+                    confirmation: entered
+                }
+            );
+
+            if (
+                completed.status !== 202 ||
+                completed.result.operationId !== operationId ||
+                completed.result.authorizationId !== preview.authorizationId ||
+                completed.result.twitchUserId !== preview.twitchUserId ||
+                completed.result.receiptPersisted !== true ||
+                completed.result.evidence?.kind !== "known-access-tokens" ||
+                completed.result.externalRevocationVerified !== false
+            ) {
+                throw new Error("Remote outcome unverified.");
+            }
+
+            console.log(JSON.stringify({
+
+                operationId,
+
+                state: completed.result.state,
+
+                evidence: completed.result.evidence,
+
+                receiptPersisted: true,
+
+                externalRevocationVerified: false
+
+            }, null, 2));
+
+            console.log(
+                "PRIVACY_KNOWN_ACCESS_RECEIPT_RECORDED"
+            );
+
+        } catch {
+
+            console.error(
+                "External outcome not confirmed. Obtain a new preview before any further action."
+            );
+        }
+
+        // Even a persisted limited receipt leaves complete
+        // external authorization verification outstanding.
+        process.exitCode = 2;
+
+        return;
+    }
+
+    if (
+        args.length === 2 &&
         args[0] === "remote-status" &&
         validOperationId(args[1])
     ) {
@@ -362,7 +576,7 @@ async function main() {
         !/^[1-9][0-9]{0,31}$/.test(args[1])
     ) {
         throw new Error(
-            "Usage: privacy-operator.mjs ACTION TWITCH_USER_ID or status OPERATION_ID or reconcile OPERATION_ID or remote-status OPERATION_ID"
+            "Usage: privacy-operator.mjs ACTION TWITCH_USER_ID or status OPERATION_ID or reconcile OPERATION_ID or remote-status OPERATION_ID or remote-recover OPERATION_ID"
         );
     }
 

@@ -524,6 +524,16 @@ async function main(): Promise<void> {
                     return messages.readPrivacyReceipt(operationId);
                 },
 
+                privacyLocalRemoval(twitchUserId) {
+                    return messages.isChannelRemoved(twitchUserId);
+                },
+
+                privacyRevocation(request) {
+                    return runtimeBridge.requestPrivacyRevocation(
+                        request
+                    );
+                },
+
                 async privacyRemoteStatus(twitchUserId) {
 
                     const localRemovalPresent =
@@ -585,8 +595,56 @@ async function main(): Promise<void> {
                 async applyPrivacyAction(
                     action,
                     twitchUserId,
-                    operationId
+                    operationId,
+                    bindAuthorization
                 ) {
+
+                    if (
+                        action === "remove-channel" &&
+                        operationId &&
+                        bindAuthorization
+                    ) {
+
+                        let authorizationId: string | null = null;
+
+                        try {
+
+                            const evidence =
+                                await runtimeBridge.requestPrivacyRevocation({
+
+                                    operationId,
+                                    twitchUserId,
+
+                                    authorizationId: null,
+
+                                    mode: "inspect",
+
+                                    confirmation: null
+                                });
+
+                            if (
+                                evidence.kind === "active" ||
+                                evidence.kind === "quarantined"
+                            ) {
+                                authorizationId =
+                                    evidence.authorizationId;
+                            }
+
+                        } catch {
+
+                            // Local deletion remains possible when
+                            // the original authorization is unknown.
+                            // This operation must never acquire a
+                            // new binding retrospectively.
+                        }
+
+                        if (authorizationId !== null) {
+
+                            // Persist before the local transaction.
+                            // Storage errors must not be swallowed.
+                            bindAuthorization(authorizationId);
+                        }
+                    }
 
                     const deletedMessages =
                         messages.applyPrivacyAction(
@@ -600,19 +658,16 @@ async function main(): Promise<void> {
                     if (deletedMessages > 0) privacyHud.retireDeletedChat();
                     if (action !== "remove-channel") return { deletedMessages };
 
-                    const prior = messages.getChannelRevocationState(twitchUserId);
-                    if (prior) return { deletedMessages, remote: prior };
-                    try {
-                        const status = await runtimeBridge.getChatConnectionStatus(twitchUserId);
-                        if (status.authorized && messages.startChannelRevocation(twitchUserId)) {
-                            await runtimeBridge.disconnectChatAuthorization(twitchUserId);
-                            messages.confirmChannelRevocation(twitchUserId);
-                            return { deletedMessages, remote: "bridge-confirmed" };
-                        }
-                        return { deletedMessages, remote: "verification-required" };
-                    } catch {
-                        return { deletedMessages, remote: "verification-required" };
-                    }
+                    // Do not infer external completion from a
+                    // generic Bridge Disconnect acknowledgment.
+                    messages.startChannelRevocation(twitchUserId);
+
+                    // External execution now requires a separate
+                    // confirmed, authorization-bound recovery preview.
+                    return {
+                        deletedMessages,
+                        remote: "verification-required"
+                    };
                 }
             });
             console.log(`[Gateway] Local admin listening on http://127.0.0.1:${localAdmin.port}`);

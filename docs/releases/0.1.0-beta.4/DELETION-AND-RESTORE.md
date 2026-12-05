@@ -45,9 +45,16 @@ Deduplizierungsfrist. `opt-out-author` führt die Löschung durch und hält
 eine zweckgebundene Sperre für die weitere Verarbeitung vor.
 `remove-channel` zieht die Freigabe zurück, beendet HUD-Auswahlen und
 entfernt die kanalbezogenen Datensätze einschließlich der dazugehörigen
-Registrierung. Es veranlasst den Bridge-seitigen Widerruf und schützt
-gegen erneute Registrierung durch alte Meldungen. Der Widerrufsstatus
-wird gesondert bestätigt.
+Registrierung und schützt gegen erneute Registrierung durch alte
+Meldungen. Die lokale Entfernung löst im neuen Privacy-Verfahren
+keinen automatischen externen Widerruf aus. Eine gesonderte
+authentifizierte Recovery verarbeitet ausschließlich die dauerhaft
+gebundene ursprüngliche Autorisierung.
+
+Ein eingeschränkter Remote Receipt belegt nur die bestätigten
+bekannten Access Tokens und gegebenenfalls das bekannte Abonnement.
+Die vollständige externe Autorisierungsaufhebung bleibt
+verification-required.
 
 Ein dauerhafter Opt-out benötigt die numerische Twitch-ID und den
 Sperrzweck. Diese Informationen bleiben getrennt vom gelöschten Chatbestand
@@ -135,3 +142,29 @@ Frist.
    freigegebenen Zustand dokumentieren. Restkopien der Staging-
    Wiederherstellung kontrolliert auslaufen lassen oder löschen.
    [Deployment und Rollback](DEPLOYMENT-AND-ROLLBACK.md)
+
+
+## Erweiterung des Privacy Journals
+
+Der neue Entwicklungsstand ergänzt das dedizierte Journal
+um privacy_remote_bindings.
+
+Anwendungsrollback und Datenwiederherstellung sind getrennt
+zu behandeln. Ältere Gateway-Builds können das erweiterte
+Journal ablehnen.
+
+Aktuelle Journal-Operationen, Autorisierungsbindungen,
+Ausführungsabsichten und eingeschränkte Receipts dürfen nicht
+durch unkontrolliertes Wiederherstellen eines älteren Journals
+verloren gehen.
+
+Die aktuelle verschlüsselte Bridge-Quarantäne, der Tokenbestand
+und der zugehörige Schlüssel sind besonders zu schützen.
+
+Bei nicht nachgewiesener Schema-Kompatibilität bleibt der
+betroffene Dienst gestoppt. Eine Wiederherstellung älterer
+Credentials oder gelöschter Daten ist kein regulärer
+Anwendungsrollback.
+
+Die integrierte Betriebsanleitung befindet sich unter
+[RC6 Privacy Operator Acceptance](RC6-PRIVACY-OPERATOR-ACCEPTANCE.md).

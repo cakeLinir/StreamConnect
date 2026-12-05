@@ -1,3 +1,32 @@
+import { randomUUID as privacyRecoveryId } from "node:crypto";
+
+import type {
+    GatewayToBridgeSchema as PrivacyGatewaySchema,
+    BridgeToGatewaySchema as PrivacyBridgeSchema
+} from "@hkc/streamconnect-shared";
+
+type RemotePrivacyRequest = Extract<
+    ReturnType<typeof PrivacyGatewaySchema.parse>,
+    { type: "privacy.revocation.request" }
+>["payload"];
+
+type RemotePrivacyEvidence = NonNullable<Extract<
+    ReturnType<typeof PrivacyBridgeSchema.parse>,
+    { type: "privacy.revocation.result" }
+>["payload"]["evidence"]>;
+
+type RemoteRecoveryMode = "start" | "resume" | "record";
+
+interface RemoteRecoveryPreview {
+    previewId: string;
+    operationId: string;
+    twitchUserId: string;
+    authorizationId: string;
+    mode: RemoteRecoveryMode;
+    evidence: RemotePrivacyEvidence;
+    expiresAt: number;
+    confirmation: string;
+}
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { timingSafeEqual, randomUUID } from "node:crypto";
 import {
@@ -19,6 +48,14 @@ export interface LocalAdminOptions {
 
     privacyReceipt?: PrivacyReceiptReader;
 
+    privacyRevocation?: (
+        request: RemotePrivacyRequest
+    ) => Promise<RemotePrivacyEvidence>;
+
+    privacyLocalRemoval?: (
+        twitchUserId: string
+    ) => boolean;
+
     privacyRemoteStatus?: (
         twitchUserId: string
     ) => Promise<{
@@ -35,7 +72,8 @@ export interface LocalAdminOptions {
     applyPrivacyAction?: (
         action: "erase-author" | "opt-out-author" | "remove-channel",
         twitchUserId: string,
-        operationId?: string
+        operationId?: string,
+        bindAuthorization?: (authorizationId: string) => void
     ) => Promise<{ deletedMessages: number; remote?: string }>;
 }
 
@@ -93,6 +131,11 @@ export async function startLocalAdminServer(options: LocalAdminOptions) {
         );
     }
 
+    const remotePreviews =
+        new Map<string, RemoteRecoveryPreview>();
+
+    const remoteBusy = new Set<string>();
+
     const journal = options.privacyJournalPath
 
         ? new PrivacyJournal(
@@ -133,7 +176,9 @@ export async function startLocalAdminServer(options: LocalAdminOptions) {
                 "/admin/privacy/status",
                 "/admin/privacy/preview",
                 "/admin/privacy/reconcile",
-                "/admin/privacy/remote-status"
+                "/admin/privacy/remote-status",
+                "/admin/privacy/remote-preview",
+                "/admin/privacy/remote-execute"
             ]
             : [
                 "/admin/grant",
@@ -182,6 +227,402 @@ export async function startLocalAdminServer(options: LocalAdminOptions) {
                 return;
             }
             const body = data as Record<string, unknown>;
+
+            if (
+                journal &&
+                (
+                    req.url === "/admin/privacy/remote-preview" ||
+                    req.url === "/admin/privacy/remote-execute"
+                )
+            ) {
+
+                const operationId = body.operationId;
+
+                const execute =
+                    req.url === "/admin/privacy/remote-execute";
+
+                if (
+                    !isOperationId(operationId) ||
+                    Object.keys(body).length !== (execute ? 3 : 1) ||
+                    (
+                        execute &&
+                        (
+                            !isOperationId(body.previewId) ||
+                            typeof body.confirmation !== "string"
+                        )
+                    )
+                ) {
+                    reply(res, 400, {
+                        error: "INVALID_REMOTE_RECOVERY_REQUEST"
+                    });
+                    return;
+                }
+
+                const operation = journal.read(operationId);
+
+                if (!operation) {
+                    reply(res, 404, {
+                        error: "OPERATION_NOT_FOUND"
+                    });
+                    return;
+                }
+
+                if (
+                    operation.action !== "remove-channel" ||
+                    operation.state !== "verification-required" ||
+                    typeof operation.twitchUserId !== "string"
+                ) {
+                    reply(res, 409, {
+                        error: "REMOTE_REVIEW_NOT_APPLICABLE"
+                    });
+                    return;
+                }
+
+                const binding =
+                    journal.readRemoteBinding(operationId);
+
+                if (
+                    !binding ||
+                    binding.twitchUserId !== operation.twitchUserId
+                ) {
+                    reply(res, 409, {
+                        error: "ORIGINAL_AUTHORIZATION_NOT_BOUND"
+                    });
+                    return;
+                }
+
+                if (
+                    !options.privacyReceipt ||
+                    !options.privacyRevocation ||
+                    !options.privacyLocalRemoval
+                ) {
+                    reply(res, 503, {
+                        error: "REMOTE_RECOVERY_UNAVAILABLE"
+                    });
+                    return;
+                }
+
+                const twitchUserId = binding.twitchUserId;
+                const authorizationId = binding.authorizationId;
+
+                const verifyLocal = (): boolean => {
+
+                    const receipt =
+                        options.privacyReceipt!(operationId);
+
+                    const current = journal.read(operationId);
+
+                    return Boolean(
+
+                        receipt &&
+                        current &&
+
+                        current.state === "verification-required" &&
+                        current.action === "remove-channel" &&
+                        current.twitchUserId === twitchUserId &&
+
+                        receipt.operationId === operationId &&
+                        receipt.action === "remove-channel" &&
+                        receipt.twitchUserId === twitchUserId &&
+                        receipt.deletedMessages === current.deletedMessages &&
+                        Number.isSafeInteger(receipt.deletedMessages) &&
+                        receipt.deletedMessages >= 0 &&
+
+                        options.privacyLocalRemoval!(twitchUserId)
+                    );
+                };
+
+                if (!verifyLocal()) {
+                    reply(res, 409, {
+                        error: "LOCAL_REMOVAL_NOT_VERIFIED"
+                    });
+                    return;
+                }
+
+                if (remoteBusy.has(operationId)) {
+                    reply(res, 409, {
+                        error: "REMOTE_OPERATION_IN_PROGRESS"
+                    });
+                    return;
+                }
+
+                if (binding.receiptCompletedAt !== null) {
+
+                    reply(res, execute ? 409 : 200, {
+
+                        operationId,
+                        twitchUserId,
+                        authorizationId,
+
+                        mode: null,
+
+                        evidence: {
+                            kind: "known-access-tokens",
+                            authorizationId,
+
+                            completedAt:
+                                binding.receiptCompletedAt,
+
+                            knownAccessTokens:
+                                binding.receiptKnownAccessTokens,
+
+                            knownSubscriptionDeleted:
+                                binding.receiptKnownSubscriptionDeleted === 1
+                        },
+
+                        receiptPersisted: true,
+
+                        externalRevocationVerified: false
+                    });
+
+                    return;
+                }
+
+                remoteBusy.add(operationId);
+
+                try {
+
+                    const inspect = () =>
+                        options.privacyRevocation!({
+
+                            operationId,
+                            twitchUserId,
+                            authorizationId,
+
+                            mode: "inspect",
+
+                            confirmation: null
+                        });
+
+                    const determineMode = (
+                        evidence: RemotePrivacyEvidence
+                    ): RemoteRecoveryMode | null => {
+
+                        if (
+                            evidence.kind === "unknown" ||
+                            evidence.authorizationId !== authorizationId
+                        ) {
+                            return null;
+                        }
+
+                        if (evidence.kind === "active") {
+                            return "start";
+                        }
+
+                        if (evidence.kind === "quarantined") {
+                            return "resume";
+                        }
+
+                        if (evidence.kind === "known-access-tokens") {
+                            return "record";
+                        }
+
+                        return null;
+                    };
+
+                    if (!execute) {
+
+                        const evidence = await inspect();
+
+                        if (!verifyLocal()) {
+                            reply(res, 409, {
+                                error: "LOCAL_REMOVAL_NOT_VERIFIED"
+                            });
+                            return;
+                        }
+
+                        const mode = determineMode(evidence);
+
+                        // A new preview invalidates the previous
+                        // preview for the same operation.
+                        remotePreviews.delete(operationId);
+
+                        if (!mode) {
+                            reply(res, 409, {
+                                error: "ORIGINAL_AUTHORIZATION_UNVERIFIED"
+                            });
+                            return;
+                        }
+
+                        const now = Date.now();
+
+                        for (const [id, preview] of remotePreviews) {
+
+                            if (preview.expiresAt <= now) {
+                                remotePreviews.delete(id);
+                            }
+                        }
+
+                        if (remotePreviews.size >= 128) {
+                            reply(res, 503, {
+                                error: "REMOTE_PREVIEW_CAPACITY_REACHED"
+                            });
+                            return;
+                        }
+
+                        const previewId = privacyRecoveryId();
+
+                        const preview: RemoteRecoveryPreview = {
+
+                            previewId,
+                            operationId,
+                            twitchUserId,
+                            authorizationId,
+
+                            mode,
+
+                            evidence,
+
+                            expiresAt: now + 300_000,
+
+                            confirmation:
+                                `remote-${mode} ${operationId} ${twitchUserId} ${authorizationId} ${previewId}`
+                        };
+
+                        remotePreviews.set(
+                            operationId,
+                            preview
+                        );
+
+                        reply(res, 200, {
+
+                            ...preview,
+
+                            receiptPersisted: false,
+
+                            externalRevocationVerified: false
+                        });
+
+                        return;
+                    }
+
+                    const preview =
+                        remotePreviews.get(operationId);
+
+                    if (
+                        !preview ||
+                        preview.expiresAt <= Date.now() ||
+                        preview.previewId !== body.previewId ||
+                        preview.confirmation !== body.confirmation ||
+                        preview.twitchUserId !== twitchUserId ||
+                        preview.authorizationId !== authorizationId
+                    ) {
+                        reply(res, 409, {
+                            error: "REMOTE_PREVIEW_REQUIRED_OR_EXPIRED"
+                        });
+                        return;
+                    }
+
+                    // Consume before any external execution.
+                    remotePreviews.delete(operationId);
+
+                    const currentEvidence = await inspect();
+
+                    if (
+                        !verifyLocal() ||
+                        preview.expiresAt <= Date.now() ||
+                        determineMode(currentEvidence) !== preview.mode ||
+                        JSON.stringify(currentEvidence) !==
+                            JSON.stringify(preview.evidence)
+                    ) {
+                        reply(res, 409, {
+                            error: "REMOTE_PREVIEW_STATE_CHANGED"
+                        });
+                        return;
+                    }
+
+                    // This intent is persisted before an external
+                    // start or resume request is dispatched.
+                    if (
+                        !journal.beginRemoteAttempt(
+                            operationId,
+                            authorizationId,
+                            preview.mode
+                        )
+                    ) {
+                        reply(res, 409, {
+                            error: "REMOTE_ATTEMPT_NOT_AUTHORIZED"
+                        });
+                        return;
+                    }
+
+                    const completed =
+                        preview.mode === "record"
+
+                            ? currentEvidence
+
+                            : await options.privacyRevocation!({
+
+                                operationId,
+                                twitchUserId,
+                                authorizationId,
+
+                                mode: preview.mode,
+
+                                confirmation:
+                                    `${preview.mode} ${operationId} ${twitchUserId} ${authorizationId}`
+                            });
+
+                    if (
+                        !verifyLocal() ||
+                        completed.kind !== "known-access-tokens" ||
+                        completed.authorizationId !== authorizationId
+                    ) {
+                        reply(res, 409, {
+                            error: "MATCHING_REMOTE_RECEIPT_REQUIRED"
+                        });
+                        return;
+                    }
+
+                    if (
+                        !journal.recordRemoteReceipt(
+                            operationId,
+                            completed
+                        )
+                    ) {
+                        throw new Error(
+                            "Limited remote receipt persistence failed."
+                        );
+                    }
+
+                    // A known-token receipt does not prove a
+                    // complete external application-grant revocation.
+                    reply(res, 202, {
+
+                        operationId,
+                        twitchUserId,
+                        authorizationId,
+
+                        state: "verification-required",
+
+                        evidence: completed,
+
+                        receiptPersisted: true,
+
+                        externalRevocationVerified: false
+                    });
+
+                } catch {
+
+                    reply(res, 503, {
+
+                        operationId,
+
+                        error:
+                            "REMOTE_OUTCOME_UNVERIFIED",
+
+                        automaticRetryPerformed: false,
+
+                        externalRevocationVerified: false
+                    });
+
+                } finally {
+
+                    remoteBusy.delete(operationId);
+                }
+
+                return;
+            }
 
             if (
                 journal &&

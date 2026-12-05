@@ -93,70 +93,29 @@ verzichten. [Discord](https://discord.hundekuchenlive.de)
 
 ## Bestätigte Löschaktionen im lokalen Betreiberprozess
 
-Dieser manuelle Block ist für autorisierte Betreiber nach Einführung von
-RC.2 vorgesehen. Er benötigt den geprüften Fall, die richtige Twitch-ID,
-den lokalen Gateway-Admin-Port und das vorhandene Admin-Geheimnis.
-`GATEWAY_LOCAL_ADMIN_SECRET` aktiviert die Schnittstelle. Der
-Standardport ist `3005`. Der Zugriff bleibt auf dem VPS-Loopback.
-Caddy führt diese Route nicht weiter.
+Für den integrierten Privacy Operator gilt die aktuelle
+[RC6-Betriebsanleitung](RC6-PRIVACY-OPERATOR-ACCEPTANCE.md).
 
-~~~powershell
-& {
-    $ErrorActionPreference = 'Stop'
-    $action = Read-Host 'Gepruefte Aktion: erase-author, opt-out-author oder remove-channel'
-    if ($action -cnotin @('erase-author', 'opt-out-author', 'remove-channel')) { throw 'Unbekannte Aktion.' }
+Die Anwendung darf ausschließlich durch autorisierte Betreiber
+nach abgeschlossener Identitäts- und Fallprüfung bedient werden.
+Der lokale Admin-Port bleibt auf dem VPS-Loopback und wird
+nicht über Caddy veröffentlicht.
 
-    $twitchUserId = Read-Host 'Verifizierte numerische Twitch-ID'
-    if ($twitchUserId -cnotmatch '^[1-9][0-9]{0,31}$') { throw 'Ungueltige Twitch-ID.' }
+Lokale Ausführung und externer Autorisierungswiderruf sind
+getrennte Arbeitsschritte. Ein bestätigter lokaler Löschvorgang
+belegt keinen vollständigen externen Twitch-Widerruf.
 
-    $portText = Read-Host 'Wirksamer Gateway-Admin-Port, leer fuer 3005'
-    $port = 3005
-    if ($portText -and (![int]::TryParse($portText, [ref] $port) -or $port -lt 1 -or $port -gt 65535)) {
-        throw 'Ungueltiger lokaler Port.'
-    }
-    if ((Read-Host 'Fall und Wirkung bestaetigt? Zum Ausfuehren AUSFUEHREN eingeben') -cne 'AUSFUEHREN') {
-        return
-    }
+Bei remove-channel bleibt der externe Status
+verification-required. Eine anschließende Recovery darf nur
+die ursprünglich gebundene Autorisierung bearbeiten.
 
-    $secret = Read-Host 'Vorhandenes Gateway-Admin-Geheimnis' -AsSecureString
-    $request = $null
-    try {
-        $request = @{
-            Uri = "http://127.0.0.1:$port/admin/privacy"
-            Method = 'Post'
-            NoProxy = $true
-            MaximumRedirection = 0
-            SkipHttpErrorCheck = $true
-            TimeoutSec = 25
-            ContentType = 'application/json'
-            Headers = @{ Authorization = 'Bearer ' + (ConvertFrom-SecureString -SecureString $secret -AsPlainText) }
-            Body = @{ action = $action; twitchUserId = $twitchUserId } | ConvertTo-Json -Compress
-        }
-        $response = Invoke-WebRequest @request
-        $status = [int] $response.StatusCode
-        if ($status -notin @(200, 202)) { throw "Admin-Aktion ergab HTTP $status." }
-        $body = $response.Content | ConvertFrom-Json
-        $remote = if ($body.remote -cin @('bridge-confirmed', 'verification-required')) { $body.remote } else { $null }
-        [pscustomobject]@{
-            httpStatus = $status
-            deletedMessages = [int] $body.deletedMessages
-            remote = $remote
-        }
-    }
-    finally {
-        if ($request) { $request.Headers.Clear() }
-        $secret.Dispose()
-    }
-}
-~~~
+Historische Operationen ohne eindeutige Bindung dürfen keine
+neuere Autorisierung auswählen.
 
-HTTP 200 mit `bridge-confirmed` ist die Bridge-Bestätigung für
-`remove-channel`. HTTP 202 mit `verification-required` bestätigt den
-lokalen Schritt und lässt den Remote-Widerruf offen. In diesem Fall
-Gateway-Sperre belassen und Ende der Autorisierung bei Twitch und im
-autorisierten Bridge-Betrieb gesondert belegen. Ein weiterer lokaler
-Aufruf ohne nachweisbare Alt-Autorisierung ist kein Widerrufsnachweis.
-Autorenlöschung und Autoren-Opt-out geben HTTP 200 mit Löschanzahl.
-Bei Transportfehler oder Timeout den tatsächlichen lokalen Fallzustand
-zuerst prüfen. Die Auswertung enthält nur HTTP-Status, Anzahl und
-freigegebenen Remote-Status.
+Ein eingeschränkter Remote Receipt ist kein Nachweis über
+den vollständigen Widerruf einer Twitch-Anwendungsfreigabe.
+Unklare Ergebnisse dürfen nicht automatisch erneut ausgeführt
+oder als abgeschlossen dokumentiert werden.
+
+Die produktive Einführung dieses Verfahrens erfordert eine
+separate Freigabe und Betriebsabnahme.

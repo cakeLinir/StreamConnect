@@ -14,7 +14,8 @@ export interface PrivacyExecutionResult {
 export type PrivacyExecutor = (
     action: OperatorPrivacyAction,
     twitchUserId: string,
-    operationId: string
+    operationId: string,
+    bindAuthorization: (authorizationId: string) => void
 ) => Promise<PrivacyExecutionResult>;
 
 export interface PrivacyExecutionReceipt {
@@ -69,8 +70,8 @@ export class PrivacyJournal {
                 SELECT name
                 FROM sqlite_master
                 WHERE type = 'table'
-                  AND name NOT LIKE 'sqlite_%'
-                  AND name <> 'privacy_operations'
+                  AND name NOT GLOB 'sqlite_*'
+                  AND name NOT IN ('privacy_operations', 'privacy_remote_bindings')
             `).all();
 
             if (foreignTables.length !== 0) {
@@ -149,6 +150,58 @@ export class PrivacyJournal {
                     ADD COLUMN reconciled_from TEXT
                 `);
             }
+
+            this.db.exec(`
+                CREATE TABLE IF NOT EXISTS privacy_remote_bindings (
+                    operation_id TEXT PRIMARY KEY
+                        REFERENCES privacy_operations(operation_id),
+
+                    twitch_user_id TEXT NOT NULL,
+
+                    authorization_id TEXT NOT NULL,
+
+                    bound_at TEXT NOT NULL,
+
+                    attempt_count INTEGER NOT NULL DEFAULT 0
+                        CHECK (attempt_count >= 0),
+
+                    last_attempt_at TEXT,
+
+                    last_attempt_mode TEXT CHECK (
+                        last_attempt_mode IN (
+                            'start',
+                            'resume',
+                            'record'
+                        )
+                    ),
+
+                    receipt_completed_at TEXT,
+
+                    receipt_known_access_tokens INTEGER CHECK (
+                        receipt_known_access_tokens BETWEEN 1 AND 5
+                    ),
+
+                    receipt_known_subscription_deleted INTEGER CHECK (
+                        receipt_known_subscription_deleted IN (0, 1)
+                    ),
+
+                    UNIQUE(twitch_user_id, authorization_id),
+
+                    CHECK (
+                        (
+                            receipt_completed_at IS NULL AND
+                            receipt_known_access_tokens IS NULL AND
+                            receipt_known_subscription_deleted IS NULL
+                        )
+                        OR
+                        (
+                            receipt_completed_at IS NOT NULL AND
+                            receipt_known_access_tokens IS NOT NULL AND
+                            receipt_known_subscription_deleted IS NOT NULL
+                        )
+                    )
+                );
+            `);
 
             const integrity = this.db.prepare(
                 "PRAGMA integrity_check"
@@ -253,7 +306,22 @@ export class PrivacyJournal {
             const result = await apply(
                 action,
                 twitchUserId,
-                operationId
+                operationId,
+
+                authorizationId => {
+
+                    if (action !== "remove-channel") {
+                        throw new Error(
+                            "Authorization binding requires channel removal."
+                        );
+                    }
+
+                    this.bindRemoteAuthorization(
+                        operationId,
+                        twitchUserId,
+                        authorizationId
+                    );
+                }
             );
 
             if (
@@ -507,6 +575,188 @@ export class PrivacyJournal {
                 reconciledFrom: operation.state
             }
         };
+    }
+
+    private bindRemoteAuthorization(
+        operationId: string,
+        twitchUserId: string,
+        authorizationId: string
+    ): void {
+
+        if (
+            !isOperationId(operationId) ||
+            !/^[1-9][0-9]{0,31}$/.test(twitchUserId) ||
+            !/^[A-Za-z0-9_-]{1,128}$/.test(authorizationId)
+        ) {
+            throw new Error(
+                "Invalid remote authorization binding."
+            );
+        }
+
+        const result = this.db.prepare(`
+            INSERT INTO privacy_remote_bindings (
+                operation_id,
+                twitch_user_id,
+                authorization_id,
+                bound_at
+            )
+            SELECT
+                operation_id,
+                twitch_user_id,
+                ?,
+                ?
+            FROM privacy_operations
+            WHERE operation_id = ?
+              AND twitch_user_id = ?
+              AND action = 'remove-channel'
+              AND state = 'started'
+        `).run(
+            authorizationId,
+            new Date().toISOString(),
+            operationId,
+            twitchUserId
+        );
+
+        if (result.changes !== 1) {
+            throw new Error(
+                "Remote authorization binding could not be persisted."
+            );
+        }
+    }
+
+    readRemoteBinding(operationId: string): {
+
+        operationId: string;
+        twitchUserId: string;
+        authorizationId: string;
+        boundAt: string;
+        attemptCount: number;
+        lastAttemptAt: string | null;
+        lastAttemptMode: string | null;
+        receiptCompletedAt: string | null;
+        receiptKnownAccessTokens: number | null;
+        receiptKnownSubscriptionDeleted: number | null;
+
+    } | undefined {
+
+        if (!isOperationId(operationId)) {
+            return undefined;
+        }
+
+        return this.db.prepare(`
+            SELECT
+                operation_id AS operationId,
+                twitch_user_id AS twitchUserId,
+                authorization_id AS authorizationId,
+                bound_at AS boundAt,
+                attempt_count AS attemptCount,
+                last_attempt_at AS lastAttemptAt,
+                last_attempt_mode AS lastAttemptMode,
+                receipt_completed_at AS receiptCompletedAt,
+                receipt_known_access_tokens AS receiptKnownAccessTokens,
+                receipt_known_subscription_deleted AS receiptKnownSubscriptionDeleted
+            FROM privacy_remote_bindings
+            WHERE operation_id = ?
+        `).get(operationId) as unknown as {
+
+            operationId: string;
+            twitchUserId: string;
+            authorizationId: string;
+            boundAt: string;
+            attemptCount: number;
+            lastAttemptAt: string | null;
+            lastAttemptMode: string | null;
+            receiptCompletedAt: string | null;
+            receiptKnownAccessTokens: number | null;
+            receiptKnownSubscriptionDeleted: number | null;
+
+        } | undefined;
+    }
+
+    beginRemoteAttempt(
+        operationId: string,
+        authorizationId: string,
+        mode: "start" | "resume" | "record"
+    ): boolean {
+
+        const result = this.db.prepare(`
+            UPDATE privacy_remote_bindings
+            SET attempt_count = attempt_count + 1,
+                last_attempt_at = ?,
+                last_attempt_mode = ?
+            WHERE operation_id = ?
+              AND authorization_id = ?
+              AND receipt_completed_at IS NULL
+              AND EXISTS (
+                  SELECT 1
+                  FROM privacy_operations
+                  WHERE operation_id = ?
+                    AND action = 'remove-channel'
+                    AND state = 'verification-required'
+              )
+        `).run(
+            new Date().toISOString(),
+            mode,
+            operationId,
+            authorizationId,
+            operationId
+        );
+
+        return result.changes === 1;
+    }
+
+    recordRemoteReceipt(
+        operationId: string,
+        evidence: {
+            kind: "known-access-tokens";
+            authorizationId: string;
+            completedAt: string;
+            knownAccessTokens: number;
+            knownSubscriptionDeleted: boolean;
+        }
+    ): boolean {
+
+        if (
+            evidence.kind !== "known-access-tokens" ||
+            !Number.isFinite(
+                Date.parse(evidence.completedAt)
+            ) ||
+            !Number.isSafeInteger(
+                evidence.knownAccessTokens
+            ) ||
+            evidence.knownAccessTokens < 1 ||
+            evidence.knownAccessTokens > 5 ||
+            typeof evidence.knownSubscriptionDeleted !== "boolean"
+        ) {
+            throw new Error("Invalid limited remote receipt.");
+        }
+
+        const result = this.db.prepare(`
+            UPDATE privacy_remote_bindings
+            SET receipt_completed_at = ?,
+                receipt_known_access_tokens = ?,
+                receipt_known_subscription_deleted = ?
+            WHERE operation_id = ?
+              AND authorization_id = ?
+              AND receipt_completed_at IS NULL
+              AND attempt_count > 0
+              AND EXISTS (
+                  SELECT 1
+                  FROM privacy_operations
+                  WHERE operation_id = ?
+                    AND action = 'remove-channel'
+                    AND state = 'verification-required'
+              )
+        `).run(
+            evidence.completedAt,
+            evidence.knownAccessTokens,
+            evidence.knownSubscriptionDeleted ? 1 : 0,
+            operationId,
+            evidence.authorizationId,
+            operationId
+        );
+
+        return result.changes === 1;
     }
 
     close(): void {

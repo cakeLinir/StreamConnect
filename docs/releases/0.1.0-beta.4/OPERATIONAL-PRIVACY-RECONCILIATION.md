@@ -1,5 +1,14 @@
 # Operational Privacy - Transaction Receipts
 
+
+> Historical development documentation.
+> The current integrated operator procedure and acceptance status
+> are documented in
+> [RC6 Privacy Operator Acceptance](RC6-PRIVACY-OPERATOR-ACCEPTANCE.md).
+> Superseded commands and historical limitations below must not
+> be treated as the current production runbook.
+
+
 ## Accepted baseline
 
 Source: 889628edf0838ee8386f9bb5c7e0c8ace3edbfcf

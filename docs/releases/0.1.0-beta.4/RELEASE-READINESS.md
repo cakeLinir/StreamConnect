@@ -90,3 +90,30 @@ RC.2-Ausgabeverzeichnis. Der historische RC.1-Paketquellstand bleibt
   freigeben.
 - Die Entscheidung über produktive Einführung und öffentliche Freigabe
   ausdrücklich treffen.
+
+
+## Technischer Entwicklungsstand vom 05.12.2026
+
+Der integrierte autorisierungsgebundene Privacy Operator
+wurde lokal technisch abgenommen.
+
+| Prüfung | Ergebnis |
+| --- | --- |
+| Shared, Bridge und Gateway Build | PASS |
+| Workspace Typecheck | PASS |
+| Vollständige Gateway-/Bridge-Lifecycle-Abnahme | PASS |
+| Dedicated Journal Security Regression | 11/11 PASS |
+| Bestehende automatische Release-Testsuite | 73/73 PASS |
+| Verifikation der akzeptierten Quelldateien | PASS |
+| Produktive Einführung des neuen Backends | OPEN |
+| Vollständige externe Twitch-Widerrufsverifikation | OPEN |
+| Vertragliche und rechtliche Freigabe | OPEN |
+
+RC.6 ist die vorgeschlagene nächste Kandidatenbezeichnung.
+Eine neue Paketidentität muss separat erstellt und geprüft
+werden. Historische RC-Pakete werden nicht überschrieben.
+
+Die technische Abnahme hebt die bestehende Sperre für
+Phase 8.5 und die öffentliche Veröffentlichung nicht auf.
+
+[Integrierte Privacy-Abnahme](RC6-PRIVACY-OPERATOR-ACCEPTANCE.md)
