@@ -1,0 +1,5 @@
+
+# Preserve exact Windows operational script bytes
+/deploy/supervisor.ps1 -text
+/deploy/health-monitor.ps1 -text
+/deploy/database-health.ps1 -text
