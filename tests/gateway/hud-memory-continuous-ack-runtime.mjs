@@ -2,6 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import { readHudResourcePolicy } from "../../apps/gateway/dist/resource-policy.js";
 
 import assert from "node:assert/strict";
+import { performance } from "node:perf_hooks";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -113,21 +114,59 @@ async function connect() {
         failure = error;
     });
 
+    let closeInfo = null;
+
+    ws.on("close", (code, reason) => {
+        closeInfo = {
+            code,
+            reason: reason.toString()
+        };
+    });
+
+    function assertHealthy() {
+        if (failure) {
+            throw failure;
+        }
+
+        if (ws.readyState !== WebSocket.OPEN) {
+            throw new Error(
+                "WebSocket unavailable: " +
+                JSON.stringify({
+                    readyState: ws.readyState,
+                    closeInfo
+                })
+            );
+        }
+    }
+
     function send(type, payload) {
-        ws.send(JSON.stringify(envelope(type, payload)));
+        assertHealthy();
+
+        ws.send(
+            JSON.stringify(envelope(type, payload)),
+            error => {
+                if (error) {
+                    failure = error;
+                }
+            }
+        );
     }
 
     async function expect(predicate, label, from = 0) {
-        const deadline = Date.now() + 3000;
+        const deadline = performance.now() + 3000;
 
-        while (Date.now() < deadline) {
+        while (true) {
             if (failure) throw failure;
 
             const found = packets.slice(from).find(predicate);
             if (found) return found;
 
-            if (ws.readyState === WebSocket.CLOSED) {
-                throw new Error(`WebSocket closed: ${label}`);
+            if (ws.readyState !== WebSocket.OPEN) {
+                throw new Error(`WebSocket unavailable: ${label}`);
+            }
+
+            if (performance.now() >= deadline) {
+                break;
             }
 
             await wait(10);
@@ -161,7 +200,13 @@ async function connect() {
         "connection.ready"
     );
 
-    return { ws, packets, send, expect };
+    return {
+        ws,
+        packets,
+        send,
+        expect,
+        assertHealthy
+    };
 }
 
 async function select(client) {
@@ -263,18 +308,35 @@ function pass(label) {
     console.log("PASS:", label);
 }
 
-async function waitFor(predicate, label, timeout = 10000) {
-    const deadline = Date.now() + timeout;
+async function waitFor(
+    predicate,
+    label,
+    timeout = 10000,
+    assertHealthy = null
+) {
+    const started = performance.now();
+    const deadline = started + timeout;
 
-    while (Date.now() < deadline) {
+    while (true) {
+        assertHealthy?.();
+
         if (predicate()) {
             return;
+        }
+
+        if (performance.now() >= deadline) {
+            break;
         }
 
         await wait(10);
     }
 
-    throw new Error("Timeout: " + label);
+    throw new Error(
+        "Timeout: " + label +
+        " (elapsedMs=" +
+        Math.round(performance.now() - started) +
+        ")"
+    );
 }
 
 function deliveryCounts() {
@@ -403,7 +465,9 @@ try {
 
         await waitFor(
             () => chatPackets(client).length >= nextAckCount,
-            "messages available for next ACK batch"
+            "messages available for next ACK batch",
+            10000,
+            client.assertHealthy
         );
 
         const batch = chatPackets(client).slice(
@@ -422,10 +486,42 @@ try {
 
         acknowledged = nextAckCount;
 
-        await waitFor(
-            () => deliveryCounts().acknowledged === acknowledged,
-            "persisted ACK batch"
-        );
+        try {
+            await waitFor(
+                () => deliveryCounts().acknowledged === acknowledged,
+                "persisted ACK batch",
+                10000,
+                client.assertHealthy
+            );
+        } catch (error) {
+            console.error(
+                "ACK_BATCH_FAILURE_STATE:",
+                JSON.stringify({
+                    expectedAcknowledged: acknowledged,
+                    database: deliveryCounts(),
+                    gateway: server.getOperationalCounts(),
+                    socketReadyState: client.ws.readyState,
+                    socketBufferedAmount: client.ws.bufferedAmount,
+                    receivedPackets: chatPackets(client).length,
+                    uniqueReceivedPackets: new Set(
+                        chatPackets(client).map(
+                            packet => packet.messageId
+                        )
+                    ).size,
+                    batch: batch.map(packet => ({
+                        messageId: packet.messageId,
+                        twitchMessageId:
+                            packet.payload.twitchMessageId,
+                        delivery: deliveries.getDelivery(
+                            recipientId,
+                            packet.payload.twitchMessageId
+                        )
+                    }))
+                })
+            );
+
+            throw error;
+        }
 
         const expectedReceived = Math.min(
             acknowledged + policy.maxInflight,
@@ -434,7 +530,9 @@ try {
 
         await waitFor(
             () => chatPackets(client).length >= expectedReceived,
-            "automatic delivery window refill"
+            "automatic delivery window refill",
+            10000,
+            client.assertHealthy
         );
 
         await wait(2000);

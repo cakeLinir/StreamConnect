@@ -26,6 +26,156 @@ function Add-Check {
     })
 }
 
+function Invoke-PrivacyHealthInspection {
+
+    param(
+        [ValidateSet("configuration","admin","journal")]
+        [string]$Mode
+    )
+
+    $Tool = Join-Path $Root "deploy\privacy-health.cjs"
+    $ConfigurationFile = Join-Path $Root "config\gateway.env"
+
+    if (-not (Test-Path -LiteralPath $Tool -PathType Leaf)) {
+        throw "Privacy health module missing"
+    }
+
+    $StartInfo = New-Object Diagnostics.ProcessStartInfo
+
+    $StartInfo.FileName = $NodePath
+    $StartInfo.Arguments = (
+        '"' + $Tool + '" ' +
+        $Mode + ' "' +
+        $ConfigurationFile + '"'
+    )
+
+    $StartInfo.WorkingDirectory = $Root
+    $StartInfo.UseShellExecute = $false
+    $StartInfo.RedirectStandardOutput = $true
+    $StartInfo.RedirectStandardError = $true
+    $StartInfo.CreateNoWindow = $true
+
+    foreach ($Key in @($StartInfo.EnvironmentVariables.Keys)) {
+
+        if (
+            [string]$Key -match
+                '^(?i:GATEWAY_|BRIDGE_|TWITCH_|STREAMCONNECT_)' -or
+            [string]$Key -in @(
+                "NODE_OPTIONS","NODE_PATH","NODE_ENV"
+            )
+        ) {
+            $StartInfo.EnvironmentVariables.Remove(
+                [string]$Key
+            )
+        }
+    }
+
+    $Process = New-Object Diagnostics.Process
+    $Process.StartInfo = $StartInfo
+
+    $Started = $false
+
+    try {
+
+        if (-not $Process.Start()) {
+            throw "Privacy inspection process failed to start"
+        }
+
+        $Started = $true
+
+        $OutputTask = $Process.StandardOutput.ReadToEndAsync()
+        $ErrorTask = $Process.StandardError.ReadToEndAsync()
+
+        if (-not $Process.WaitForExit(25000)) {
+
+            $Process.Kill()
+            $null = $Process.WaitForExit(5000)
+
+            throw "Privacy inspection timed out"
+        }
+
+        $Output = $OutputTask.GetAwaiter().GetResult()
+        $null = $ErrorTask.GetAwaiter().GetResult()
+
+        if ($Process.ExitCode -ne 0) {
+            throw "Privacy inspection failed"
+        }
+
+        return (
+            ConvertFrom-Json -InputObject $Output
+        )
+
+    }
+    finally {
+
+        if ($Started -and -not $Process.HasExited) {
+
+            $Process.Kill()
+            $null = $Process.WaitForExit(5000)
+        }
+
+        $Process.Dispose()
+    }
+}
+
+function Test-ProtectedPrivacyPath {
+
+    param([string]$Path)
+
+    $Item = Get-Item -LiteralPath $Path -Force
+
+    if (
+        $Item.Attributes -band
+        [IO.FileAttributes]::ReparsePoint
+    ) {
+        return $false
+    }
+
+    $Acl = Get-Acl -LiteralPath $Path
+
+    $AllowedSids = @(
+        "S-1-5-18",
+        "S-1-5-32-544"
+    )
+
+    $OwnerSid = $Acl.GetOwner(
+        [Security.Principal.SecurityIdentifier]
+    ).Value
+
+    if ($OwnerSid -notin $AllowedSids) {
+        return $false
+    }
+
+    $Rules = @(
+        $Acl.GetAccessRules(
+            $true,
+            $true,
+            [Security.Principal.SecurityIdentifier]
+        )
+    )
+
+    foreach ($Rule in $Rules) {
+
+        if (
+            $Rule.AccessControlType -eq
+                [Security.AccessControl.AccessControlType]::Allow -and
+            $Rule.IdentityReference.Value -notin $AllowedSids
+        ) {
+            return $false
+        }
+    }
+
+    $SystemRules = @(
+        $Rules | Where-Object {
+            $_.IdentityReference.Value -eq "S-1-5-18" -and
+            $_.AccessControlType -eq
+                [Security.AccessControl.AccessControlType]::Allow
+        }
+    )
+
+    return ($SystemRules.Count -gt 0)
+}
+
 function Test-SystemOwner {
     param($Process)
 
@@ -286,6 +436,293 @@ try {
 
         Add-Check "bridge" $BackendStatus `
             "Supervisor unavailable for process correlation"
+    }
+
+    # Privacy administration is checked independently
+    # of Bridge availability.
+
+    $PrivacyConfiguration = $null
+
+    try {
+
+        $PrivacyConfiguration = Invoke-PrivacyHealthInspection `
+            "configuration"
+
+        if (
+            $null -eq $PrivacyConfiguration -or
+            $PrivacyConfiguration.enabled -isnot [bool]
+        ) {
+            throw "Invalid privacy configuration result"
+        }
+
+        if ($PrivacyConfiguration.enabled) {
+
+            if (
+                $PrivacyConfiguration.adminPort -ne 3005 -or
+                [string]::IsNullOrWhiteSpace(
+                    $PrivacyConfiguration.journalPath
+                )
+            ) {
+                throw "Invalid active privacy configuration"
+            }
+
+            Add-Check "privacy-configuration" "HEALTHY" `
+                "Active privacy configuration verified"
+
+        }
+        else {
+
+            Add-Check "privacy-configuration" "HEALTHY" `
+                "Privacy administration not configured"
+        }
+
+    }
+    catch {
+
+        $PrivacyConfiguration = $null
+
+        Add-Check "privacy-configuration" "CRITICAL" `
+            "Privacy configuration missing or invalid"
+    }
+
+    if ($null -eq $PrivacyConfiguration) {
+
+        foreach ($CheckName in @(
+            "gateway-port-3005",
+            "privacy-journal-access",
+            "privacy-admin-authentication",
+            "privacy-journal-integrity"
+        )) {
+            Add-Check $CheckName "UNKNOWN" `
+                "Privacy configuration could not be verified"
+        }
+
+    }
+    elseif (-not $PrivacyConfiguration.enabled) {
+
+        $UnexpectedAdminListeners = @(
+            $Listeners | Where-Object {
+                $_.LocalPort -eq 3005 -and
+                $null -ne $GatewayId -and
+                $_.OwningProcess -eq $GatewayId
+            }
+        )
+
+        if ($UnexpectedAdminListeners.Count -gt 0) {
+
+            Add-Check "gateway-port-3005" "CRITICAL" `
+                "Unexpected administration listener"
+
+        }
+        else {
+
+            Add-Check "gateway-port-3005" "HEALTHY" `
+                "Administration listener not required"
+        }
+
+        foreach ($CheckName in @(
+            "privacy-journal-access",
+            "privacy-admin-authentication",
+            "privacy-journal-integrity"
+        )) {
+            Add-Check $CheckName "HEALTHY" `
+                "Not applicable: privacy administration disabled"
+        }
+
+    }
+    else {
+
+        $AdminListenerVerified = $false
+        $JournalAccessVerified = $false
+        $AdminPort = [int]$PrivacyConfiguration.adminPort
+
+        $AdminListeners = @(
+            $Listeners | Where-Object {
+                $_.LocalPort -eq $AdminPort
+            }
+        )
+
+        if (
+            $null -ne $GatewayId -and
+            $AdminListeners.Count -eq 1 -and
+            $AdminListeners[0].OwningProcess -eq $GatewayId -and
+            $AdminListeners[0].LocalAddress -eq "127.0.0.1"
+        ) {
+
+            $AdminListenerVerified = $true
+
+            Add-Check "gateway-port-3005" "HEALTHY" `
+                "Exact Gateway-owned IPv4 loopback listener verified"
+
+        }
+        elseif (
+            $StopRequested -and
+            $AdminListeners.Count -eq 0
+        ) {
+
+            Add-Check "gateway-port-3005" "MAINTENANCE" `
+                "Supervisor stop marker present"
+
+        }
+        else {
+
+            Add-Check "gateway-port-3005" "CRITICAL" `
+                "Missing or unexpected privacy listener"
+        }
+
+        try {
+
+            $JournalPath = [string]$PrivacyConfiguration.journalPath
+
+            $JournalParent = Split-Path `
+                -Path $JournalPath `
+                -Parent
+
+            $ConfigurationPath = Join-Path `
+                $Root "config\gateway.env"
+
+            if (
+                -not (Test-Path -LiteralPath $JournalPath -PathType Leaf) -or
+                -not (Test-ProtectedPrivacyPath $JournalPath) -or
+                -not (Test-ProtectedPrivacyPath $JournalParent) -or
+                -not (Test-ProtectedPrivacyPath $ConfigurationPath)
+            ) {
+                throw "Privacy path access policy not verified"
+            }
+
+            $JournalAccessVerified = $true
+
+            Add-Check "privacy-journal-access" "HEALTHY" `
+                "Journal and configuration ACL allowlist verified"
+
+        }
+        catch {
+
+            Add-Check "privacy-journal-access" "CRITICAL" `
+                "Journal or configuration access policy failed"
+        }
+
+        if ($StopRequested) {
+
+            Add-Check "privacy-admin-authentication" "MAINTENANCE" `
+                "Supervisor stop marker present"
+
+        }
+        elseif (
+            -not $AdminListenerVerified -or
+            -not $JournalAccessVerified
+        ) {
+
+            Add-Check "privacy-admin-authentication" "UNKNOWN" `
+                "Required listener or protected paths unavailable"
+
+        }
+        else {
+
+            try {
+
+                $AdminResult = Invoke-PrivacyHealthInspection `
+                    "admin"
+
+                if (
+                    $AdminResult.enabled -ne $true -or
+                    $AdminResult.status -ne "HEALTHY" -or
+                    $AdminResult.missingSecretStatus -ne 401 -or
+                    $AdminResult.wrongSecretStatus -ne 401 -or
+                    $AdminResult.authenticatedStatus -ne 404 -or
+                    $AdminResult.securityHeadersVerified -ne $true -or
+                    $AdminResult.credentialsIncluded -ne $false -or
+                    $AdminResult.executionRequestSent -ne $false
+                ) {
+                    throw "Privacy authentication not verified"
+                }
+
+                Add-Check "privacy-admin-authentication" "HEALTHY" `
+                    "Unauthorized 401 and authenticated status 404 verified"
+
+            }
+            catch {
+
+                Add-Check "privacy-admin-authentication" "CRITICAL" `
+                    "Non-destructive privacy API inspection failed"
+            }
+        }
+
+        try {
+
+            $PrivacyDatabaseResult = ConvertFrom-Json -InputObject (
+                [IO.File]::ReadAllText(
+                    "$MonitorRoot\database-health.json"
+                )
+            )
+
+            if (
+                $PrivacyDatabaseResult.schemaVersion -ne 1 -or
+                $PrivacyDatabaseResult.executionIdentity -ne "S-1-5-18" -or
+                $PrivacyDatabaseResult.executionFailed -ne $false -or
+                $null -eq $PrivacyDatabaseResult.privacyJournal
+            ) {
+                throw "Privacy database report invalid"
+            }
+
+            $PrivacyReport = $PrivacyDatabaseResult.privacyJournal
+
+            $PrivacyReportCompleted = [datetimeoffset]::Parse(
+                [string]$PrivacyDatabaseResult.completedAtUtc,
+                [Globalization.CultureInfo]::InvariantCulture
+            ).UtcDateTime
+
+            $PrivacyAgeHours = (
+                [datetime]::UtcNow - $PrivacyReportCompleted
+            ).TotalHours
+
+            if (
+                $PrivacyAgeHours -lt 0 -or
+                $PrivacyReport.enabled -ne $true -or
+                $PrivacyReport.journalPath -ne
+                    $PrivacyConfiguration.journalPath -or
+                $PrivacyReport.readOnly -ne $true -or
+                $PrivacyReport.queryOnly -ne $true -or
+                $PrivacyReport.automaticRepairPerformed -ne $false
+            ) {
+                throw "Privacy database report contract invalid"
+            }
+
+            if (
+                $PrivacyReport.status -eq "CRITICAL" -or
+                $PrivacyReport.schemaVerified -ne $true -or
+                $PrivacyReport.integrityOk -ne $true -or
+                $null -eq $PrivacyReport.foreignKeyViolations -or
+                $PrivacyReport.foreignKeyViolations -ne 0
+            ) {
+
+                Add-Check "privacy-journal-integrity" "CRITICAL" `
+                    "Privacy journal inspection reported violations"
+
+            }
+            elseif ($PrivacyReport.status -ne "HEALTHY") {
+
+                throw "Privacy journal health result invalid"
+
+            }
+            elseif ($PrivacyAgeHours -gt 26) {
+
+                Add-Check "privacy-journal-integrity" "DEGRADED" `
+                    "Privacy journal integrity report older than 26 hours"
+
+            }
+            else {
+
+                Add-Check "privacy-journal-integrity" "HEALTHY" `
+                    "Read-only dedicated journal integrity verified"
+            }
+
+        }
+        catch {
+
+            Add-Check "privacy-journal-integrity" "UNKNOWN" `
+                "Privacy journal integrity report unavailable or invalid"
+        }
     }
 
     if ($null -ne $BridgeId -and $null -ne $GatewayId) {

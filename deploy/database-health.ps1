@@ -215,6 +215,147 @@ try {
         $ExitCode = 2
     }
 
+    # Inspect the dedicated Privacy journal separately.
+    # Do not recreate, migrate or repair it.
+
+    $PrivacyJournalResult = $null
+
+    try {
+
+        $PrivacyTool = Join-Path `
+            $Root "deploy\privacy-health.cjs"
+
+        $GatewayConfiguration = Join-Path `
+            $Root "config\gateway.env"
+
+        if (-not (
+            Test-Path -LiteralPath $PrivacyTool -PathType Leaf
+        )) {
+            throw "Privacy health module missing"
+        }
+
+        $PrivacyStartInfo = New-Object Diagnostics.ProcessStartInfo
+
+        $PrivacyStartInfo.FileName = $NodePath
+        $PrivacyStartInfo.Arguments = (
+            '"' + $PrivacyTool + '" journal "' +
+            $GatewayConfiguration + '"'
+        )
+
+        $PrivacyStartInfo.WorkingDirectory = $Root
+        $PrivacyStartInfo.UseShellExecute = $false
+        $PrivacyStartInfo.RedirectStandardOutput = $true
+        $PrivacyStartInfo.RedirectStandardError = $true
+        $PrivacyStartInfo.CreateNoWindow = $true
+
+        foreach ($Key in @(
+            $PrivacyStartInfo.EnvironmentVariables.Keys
+        )) {
+
+            if (
+                [string]$Key -match
+                    '^(?i:GATEWAY_|BRIDGE_|TWITCH_|STREAMCONNECT_)' -or
+                [string]$Key -in @(
+                    "NODE_OPTIONS","NODE_PATH","NODE_ENV"
+                )
+            ) {
+                $PrivacyStartInfo.EnvironmentVariables.Remove(
+                    [string]$Key
+                )
+            }
+        }
+
+        $PrivacyProcess = New-Object Diagnostics.Process
+        $PrivacyProcess.StartInfo = $PrivacyStartInfo
+
+        $PrivacyStarted = $false
+
+        try {
+
+            if (-not $PrivacyProcess.Start()) {
+                throw "Privacy journal inspection start failed"
+            }
+
+            $PrivacyStarted = $true
+
+            $PrivacyOutputTask = `
+                $PrivacyProcess.StandardOutput.ReadToEndAsync()
+
+            $PrivacyErrorTask = `
+                $PrivacyProcess.StandardError.ReadToEndAsync()
+
+            if (-not $PrivacyProcess.WaitForExit(25000)) {
+
+                $PrivacyProcess.Kill()
+                $null = $PrivacyProcess.WaitForExit(5000)
+
+                throw "Privacy journal inspection timed out"
+            }
+
+            $PrivacyOutput = `
+                $PrivacyOutputTask.GetAwaiter().GetResult()
+
+            $null = $PrivacyErrorTask.GetAwaiter().GetResult()
+
+            if ($PrivacyProcess.ExitCode -ne 0) {
+                throw "Privacy journal inspection failed"
+            }
+
+            $PrivacyJournalResult = ConvertFrom-Json `
+                -InputObject $PrivacyOutput
+
+        }
+        finally {
+
+            if (
+                $PrivacyStarted -and
+                -not $PrivacyProcess.HasExited
+            ) {
+                $PrivacyProcess.Kill()
+                $null = $PrivacyProcess.WaitForExit(5000)
+            }
+
+            $PrivacyProcess.Dispose()
+        }
+
+        if (
+            $null -eq $PrivacyJournalResult -or
+            $PrivacyJournalResult.enabled -isnot [bool] -or
+            $PrivacyJournalResult.automaticRepairPerformed -ne $false
+        ) {
+            throw "Privacy journal inspection contract invalid"
+        }
+
+        if ($PrivacyJournalResult.enabled) {
+
+            if (
+                $PrivacyJournalResult.readOnly -ne $true -or
+                $PrivacyJournalResult.queryOnly -ne $true -or
+                $PrivacyJournalResult.status -notin @(
+                    "HEALTHY","CRITICAL"
+                )
+            ) {
+                throw "Privacy journal inspection contract invalid"
+            }
+
+        }
+        elseif (
+            $PrivacyJournalResult.status -ne "NOT_CONFIGURED"
+        ) {
+            throw "Disabled privacy journal contract invalid"
+        }
+
+    }
+    catch {
+
+        $PrivacyJournalResult = [ordered]@{
+            enabled = $null
+            status = "UNKNOWN"
+            executionFailed = $true
+            automaticRepairPerformed = $false
+        }
+    }
+
     $Result = [ordered]@{
         schemaVersion = 1
         checkedAtUtc = $StartedAt.ToString("o")
@@ -232,12 +373,24 @@ try {
         foreignKeyViolations = $Inspection.foreignKeyViolations
         journalMode = $Inspection.journalMode
         automaticRepairPerformed = $false
+        privacyJournal = $PrivacyJournalResult
     }
 
     Write-Result $Result
 
     Write-Output "DATABASE_HEALTH_CHECK_COMPLETED"
     Write-Output "DATABASE_STATUS: $Status"
+    Write-Output "PRIVACY_JOURNAL_STATUS: $($PrivacyJournalResult.status)"
+
+    if ($PrivacyJournalResult.status -eq "CRITICAL") {
+        $ExitCode = 2
+    }
+    elseif (
+        $PrivacyJournalResult.status -eq "UNKNOWN" -and
+        $ExitCode -eq 0
+    ) {
+        $ExitCode = 1
+    }
 }
 catch {
     $ExitCode = 1

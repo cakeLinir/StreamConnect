@@ -556,6 +556,35 @@ try {
 
         await synchronize(restarted);
 
+        if (
+            unexpected !== null ||
+            duplicateIds.length !== 0 ||
+            receivedIds.size !== 150
+        ) {
+            console.error(
+                "REPLAY_ASSERTION_FAILURE:",
+                JSON.stringify({
+                    configuredAckTimeoutMs: ackTimeoutMs,
+                    unexpected,
+                    uniqueReceived: receivedIds.size,
+                    duplicateFrames: duplicateIds.length,
+                    distinctDuplicatedMessages:
+                        new Set(duplicateIds).size,
+                    gateway: server.getOperationalCounts(),
+                    socketReadyState:
+                        restarted.ws.readyState,
+                    duplicateDeliveries:
+                        [...new Set(duplicateIds)].map(id => ({
+                            id,
+                            delivery: deliveries.getDelivery(
+                                recipientId,
+                                id
+                            )
+                        }))
+                })
+            );
+        }
+
         assert.equal(unexpected, null);
         assert.equal(duplicateIds.length, 0);
         assert.equal(receivedIds.size, 150);
@@ -603,10 +632,48 @@ try {
         console.log("DUPLICATE_FRAMES: 0");
         console.log("IDENTICAL_TIMESTAMP_CURSOR: PASS");
 
+        const acknowledgedReplayStart =
+            restarted.packets.length;
+
+        const duplicatesBeforeReplay =
+            duplicateIds.length;
+
+        const gatewayBeforeReplay =
+            server.getOperationalCounts();
+
         server.deliverPending(recipientId);
-    await new Promise(resolve => setImmediate(resolve));
+        await new Promise(resolve => setImmediate(resolve));
 
         await synchronize(restarted);
+        await wait(ackTimeoutMs);
+        await synchronize(restarted);
+
+        const acknowledgedReplayFrames =
+            restarted.packets
+                .slice(acknowledgedReplayStart)
+                .filter(packet => packet.type === "chat.message");
+
+        const gatewayAfterReplay =
+            server.getOperationalCounts();
+
+        assert.equal(unexpected, null);
+        assert.equal(duplicateIds.length, duplicatesBeforeReplay);
+        assert.equal(acknowledgedReplayFrames.length, 0);
+
+        assert.equal(
+            gatewayAfterReplay.chatFramesQueued,
+            gatewayBeforeReplay.chatFramesQueued
+        );
+
+        for (const id of validIds) {
+            const delivery = deliveries.getDelivery(
+                recipientId,
+                id
+            );
+
+            assert.equal(delivery.status, "acknowledged");
+            assert.equal(delivery.attemptCount, 1);
+        }
 
         console.log("ACKNOWLEDGED_REPLAY: 0");
     } finally {

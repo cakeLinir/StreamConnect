@@ -22,6 +22,11 @@ $MaxStartsPerWindow = 10
 
 $AllBackendPorts = @(3002,3003,3004,3006,3007)
 
+$PrivacyConfigurationModule = Join-Path $Root `
+    "deploy\privacy-configuration.cjs"
+
+$PrivacyAdminPort = $null
+
 $Services = @{
     gateway = @{
         Name = "gateway"
@@ -151,6 +156,87 @@ function Assert-NoUnmanagedBackend {
     }
 }
 
+function Initialize-PrivacyConfiguration {
+
+    if (-not (
+        Test-Path -LiteralPath $PrivacyConfigurationModule -PathType Leaf
+    )) {
+        throw "Privacy configuration module missing"
+    }
+
+    # Never print raw native process output or configuration values.
+    $ConfigurationOutput = @(
+        & $Node `
+            $PrivacyConfigurationModule `
+            $Services["gateway"].Env `
+            2>$null
+    )
+
+    if ($LASTEXITCODE -ne 0) {
+        throw "Privacy configuration validation failed"
+    }
+
+    try {
+        $Configuration = ConvertFrom-Json -InputObject (
+            $ConfigurationOutput -join "`n"
+        )
+    }
+    catch {
+        throw "Privacy configuration result invalid"
+    }
+
+    if (
+        $null -eq $Configuration -or
+        $Configuration.enabled -isnot [bool]
+    ) {
+        throw "Privacy configuration contract invalid"
+    }
+
+    if (-not $Configuration.enabled) {
+
+        if (
+            $null -ne $Configuration.adminPort -or
+            $null -ne $Configuration.journalPath
+        ) {
+            throw "Disabled privacy configuration contract invalid"
+        }
+
+        $script:PrivacyAdminPort = $null
+
+        Write-SupervisorLog "Privacy administration disabled"
+
+        return
+    }
+
+    if (
+        $Configuration.adminPort -ne 3005 -or
+        [string]::IsNullOrWhiteSpace(
+            $Configuration.journalPath
+        )
+    ) {
+        throw "Enabled privacy configuration contract invalid"
+    }
+
+    $script:PrivacyAdminPort = 3005
+
+    $Services["gateway"].Ports = @(
+        @($Services["gateway"].Ports) +
+        $script:PrivacyAdminPort |
+        Sort-Object -Unique
+    )
+
+    $script:AllBackendPorts = @(
+        @($script:AllBackendPorts) +
+        $script:PrivacyAdminPort |
+        Sort-Object -Unique
+    )
+
+    Write-SupervisorLog (
+        "Privacy administration enabled; required gateway port: " +
+        $script:PrivacyAdminPort
+    )
+}
+
 function Test-ServiceReady {
     param([string]$Name)
 
@@ -178,6 +264,19 @@ function Test-ServiceReady {
 
         if ($PortListeners.Count -eq 0) {
             return $false
+        }
+
+        if (
+            $Name -eq "gateway" -and
+            $null -ne $PrivacyAdminPort -and
+            $RequiredPort -eq $PrivacyAdminPort
+        ) {
+            if (
+                $PortListeners.Count -ne 1 -or
+                $PortListeners[0].LocalAddress -ne "127.0.0.1"
+            ) {
+                throw "Invalid privacy administration listener binding"
+            }
         }
 
         foreach ($PortListener in $PortListeners) {
@@ -419,7 +518,6 @@ try {
         }
 
         Assert-NoUnmanagedBackend
-        Assert-PortsFree $AllBackendPorts
 
         # Node --env-file does not override existing
         # process environment variables.
@@ -445,6 +543,10 @@ try {
                 )
             }
         }
+
+        Initialize-PrivacyConfiguration
+
+        Assert-PortsFree $AllBackendPorts
 
         Write-SupervisorLog "Beta supervisor started"
 
